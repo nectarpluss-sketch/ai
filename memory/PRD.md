@@ -1,16 +1,43 @@
 # AI M580 — Product Requirements Document
 
-Last updated: 2026-08-24
+Last updated: 2026-08-24 (iteration 7 — video chunking + provider hardening)
 
 ## Overview
 AI M580 is a full-stack Arabic-first AI mobile app on Expo + FastAPI + MongoDB.
 It offers streaming AI chat, AI image generation, AI video generation with automatic
-chunking + Arabic voice-over, and an AI app builder that also accepts a reference
-image (Vision AI).
+chunking + Arabic voice-over, real image search from the internet, image-to-image
+editing, and a manual subscription system for PRO/PREMIUM plans.
 
 All generative-media traffic (T2I / T2V / I2V / Arabic TTS) goes through
-**WaveSpeedAI**. Chat and Vision analysis go through the **Emergent LLM Key** (GPT-5.4
-and Gemini Nano Banana are available via the same universal key).
+**WaveSpeedAI**. Chat and Vision analysis go through the **Emergent LLM Key**.
+
+## Iteration 7 changes (root-cause fix for "Provider rejected" video error)
+1. **Video chunk limit corrected**: `V_CHUNK_MAX_SECONDS` was 20s → now **10s** to match
+   Pruna's *official* p-video docs (duration range 1–10). All user-facing durations
+   4–60s are transparently split by `plan_video_chunks()` and merged by ffmpeg.
+2. **ffmpeg installed** (`apt-get install -y ffmpeg`) — the container had shipped
+   without it, which caused every chunked video to fail during the merge step.
+3. **Detailed provider error surfacing**: `poll_until_done()` now includes the
+   raw provider message (e.g. `provider failed: <reason>`) in the exception. The
+   video job handler writes a full `audit_logs` row (`video.provider_error`) and
+   stores an Arabic-friendly message in `media_jobs.error` while keeping the
+   raw detail in `media_jobs.error_detail` for admins.
+4. **Verified end-to-end** with real WaveSpeed calls:
+   - 4s / 8s / 10s → single-chunk generation ✓
+   - 15s → chunked 8s+7s, merged with Arabic TTS overlay ✓
+   - 20s → chunked 10s+10s, no audio ✓
+5. WhatsApp CTA removed from the /subscribe page per user request.
+
+## Manual Subscription System (iteration 6, still active)
+- Plans: PRO ($10 / 4,000 credits) & PREMIUM ($18 / 8,000 credits), 30 days.
+- `POST /api/subscriptions/request` creates a `pending` row (409 if one already pending).
+- `POST /api/admin/subscription-requests/{id}/approve` — atomic claim:
+  `updateOne({id, status:'pending'}, {status:'approving'})` before crediting, with a
+  best-effort refund + reset if any downstream write fails.
+- `POST /api/admin/subscription-requests/{id}/reject` — atomic conditional update.
+- Frontend: `/upgrade`, `/subscribe`, admin `طلبات الاشتراك` tab, admin
+  `إعدادات الدفع` tab.
+
 
 ## Core Requirements Delivered
 1. **Branding**: renamed to “AI M580”. New Neural-Core app icon set (icon.png,

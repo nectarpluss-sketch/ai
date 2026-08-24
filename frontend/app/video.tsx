@@ -10,6 +10,7 @@ import * as Sharing from "expo-sharing";
 import * as FileSystem from "expo-file-system/legacy";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { useAudioPlayer } from "expo-audio";
+import { useRouter } from "expo-router";
 
 import { Screen, Header, BrandButton, brandTextStyle } from "@/src/components/ui";
 import { COLORS, BRAND_GRADIENT, FONTS, RADIUS, glowShadow, panelShadow } from "@/src/theme/colors";
@@ -48,6 +49,7 @@ const STEP_LABEL: Record<string, string> = {
 
 export default function VideoPage() {
   const insets = useSafeAreaInsets();
+  const router = useRouter();
   const { token, user, refreshUser } = useAuth();
   const [prompt, setPrompt] = useState("");
   const [ratio, setRatio] = useState<string>("9:16");
@@ -108,6 +110,10 @@ export default function VideoPage() {
       try { setSavedPrompts(await api<SavedPrompt[]>("/api/prompts")); } catch { /* ignore */ }
     })();
   }, []);
+
+  const visiblePrompts = libraryCategory === "all"
+    ? savedPrompts
+    : savedPrompts.filter((p) => (p.category || "general") === libraryCategory);
 
   const pickImage = useCallback(async () => {
     const current = await ImagePicker.getMediaLibraryPermissionsAsync();
@@ -355,9 +361,14 @@ export default function VideoPage() {
           {estimate && (
             <View style={styles.estimateBox} testID="video-estimate">
               <Text style={styles.estimateText}>
-                التكلفة التقديرية: {estimate.total} نقطة{estimate.chunks.length > 1 ? ` — ${estimate.chunks.length} مقاطع` : ""}
+                تكلفة هذا الفيديو: {estimate.total} نقطة{estimate.chunks.length > 1 ? ` — ${estimate.chunks.length} مقاطع` : ""}
                 {typeof user?.credits === "number" ? ` · رصيدك: ${user.credits}` : ""}
               </Text>
+              {typeof user?.credits === "number" && estimate.total > 0 && (
+                <Text style={styles.estimateHint} testID="video-remaining-count">
+                  يمكنك إنشاء ≈ {Math.floor(Math.max(0, user.credits) / estimate.total)} فيديو بهذه الإعدادات
+                </Text>
+              )}
             </View>
           )}
 
@@ -367,6 +378,14 @@ export default function VideoPage() {
               <Text style={styles.insufficientText}>
                 الرصيد غير كافٍ — تحتاج إلى {Math.max(0, estimate.total - user.credits)} نقطة إضافية.
               </Text>
+              <Pressable
+                testID="video-upgrade-btn"
+                onPress={() => router.push({ pathname: "/upgrade", params: { needed: String(Math.max(0, estimate.total - (user.credits || 0))), reason: "إنشاء الفيديو", from: "video" } } as any)}
+                style={styles.upgradeInlineBtn}
+              >
+                <Feather name="zap" size={12} color={COLORS.primaryForeground} />
+                <Text style={styles.upgradeInlineText}>ترقية</Text>
+              </Pressable>
             </View>
           )}
 
@@ -413,14 +432,41 @@ export default function VideoPage() {
               <Text style={styles.modalTitle}>مكتبة النصوص المحفوظة</Text>
               <Pressable testID="prompt-library-close" onPress={() => setLibraryOpen(false)} hitSlop={8}><Feather name="x" size={18} color={COLORS.foreground} /></Pressable>
             </View>
+
+            {/* Category filter */}
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 6 }}>
+              {(["all", "cinematic", "cartoon", "ads", "general"] as const).map((c) => {
+                const active = libraryCategory === c;
+                return (
+                  <Pressable key={c} testID={`prompt-cat-${c}`} onPress={() => setLibraryCategory(c)} style={[styles.catChip, active && styles.catChipActive]}>
+                    <Text style={[styles.catChipText, active && { color: COLORS.primary }]}>{CATEGORY_LABELS[c]}</Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            {/* Save-category selector */}
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
+              <Text style={[styles.label, { alignSelf: "center", marginRight: 4 }]}>عند الحفظ:</Text>
+              {(["cinematic", "cartoon", "ads", "general"] as const).map((c) => {
+                const active = saveCategory === c;
+                return (
+                  <Pressable key={c} testID={`prompt-savecat-${c}`} onPress={() => setSaveCategory(c)} style={[styles.catChipSmall, active && styles.catChipActive]}>
+                    <Text style={[styles.catChipTextSmall, active && { color: COLORS.primary }]}>{CATEGORY_LABELS[c]}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
             <ScrollView contentContainerStyle={{ paddingVertical: 8 }}>
-              {savedPrompts.length === 0 ? (
-                <Text style={styles.modalEmpty}>لا توجد نصوص محفوظة. احفظ نص الوصف الحالي أولاً.</Text>
-              ) : savedPrompts.map((p) => (
+              {visiblePrompts.length === 0 ? (
+                <Text style={styles.modalEmpty}>لا توجد نصوص محفوظة في هذه الفئة.</Text>
+              ) : visiblePrompts.map((p) => (
                 <View key={p.id} style={styles.promptRow}>
                   <Pressable testID={`prompt-apply-${p.id}`} onPress={() => applyPrompt(p)} style={{ flex: 1 }}>
                     <Text style={styles.promptTitle} numberOfLines={1}>{p.title}</Text>
                     <Text style={styles.promptText} numberOfLines={2}>{p.text}</Text>
+                    {p.category ? <Text style={styles.promptCategory}>{CATEGORY_LABELS[p.category] || p.category}</Text> : null}
                   </Pressable>
                   <Pressable testID={`prompt-delete-${p.id}`} onPress={() => deletePrompt(p.id)} hitSlop={6} style={styles.promptDelete}>
                     <Feather name="trash-2" size={14} color="#FCA5A5" />
@@ -515,8 +561,11 @@ const styles = StyleSheet.create({
   sampleText: { fontFamily: FONTS.bold, fontSize: 12, color: COLORS.foreground },
   estimateBox: { marginTop: 16, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: "rgba(52,203,206,0.3)", backgroundColor: "rgba(52,203,206,0.08)", padding: 12 },
   estimateText: { fontFamily: FONTS.medium, fontSize: 12, color: COLORS.accent, textAlign: "right" },
+  estimateHint: { marginTop: 4, fontFamily: FONTS.body, fontSize: 11, color: COLORS.mutedForeground, textAlign: "right" },
   insufficientBox: { marginTop: 8, flexDirection: "row", alignItems: "center", gap: 6, borderRadius: RADIUS.md, borderWidth: 1, borderColor: "rgba(225,75,59,0.35)", backgroundColor: "rgba(225,75,59,0.10)", paddingHorizontal: 10, paddingVertical: 8 },
   insufficientText: { flex: 1, fontFamily: FONTS.medium, fontSize: 12, color: "#FCA5A5", textAlign: "right" },
+  upgradeInlineBtn: { flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: COLORS.primary, paddingHorizontal: 10, paddingVertical: 6, borderRadius: RADIUS.sm },
+  upgradeInlineText: { fontFamily: FONTS.bold, fontSize: 11, color: COLORS.primaryForeground },
   errorBox: { marginTop: 16, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: "rgba(225,75,59,0.4)", backgroundColor: COLORS.destructiveBg, padding: 16 },
   errorText: { fontFamily: FONTS.medium, fontSize: 13, color: "#FCA5A5", textAlign: "right" },
   settingsBtn: { marginTop: 12, alignSelf: "flex-end", borderRadius: RADIUS.md, borderWidth: 1, borderColor: COLORS.border, paddingHorizontal: 14, paddingVertical: 8 },
@@ -542,6 +591,12 @@ const styles = StyleSheet.create({
   promptTitle: { fontFamily: FONTS.bold, fontSize: 13, color: COLORS.foreground, textAlign: "right" },
   promptText: { marginTop: 2, fontFamily: FONTS.body, fontSize: 12, color: COLORS.mutedForeground, textAlign: "right" },
   promptDelete: { width: 32, height: 32, borderRadius: RADIUS.sm, alignItems: "center", justifyContent: "center", backgroundColor: COLORS.muted },
+  promptCategory: { marginTop: 4, fontFamily: FONTS.medium, fontSize: 10, color: COLORS.primary, textAlign: "right" },
+  catChip: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: RADIUS.pill, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.secondary },
+  catChipActive: { borderColor: "rgba(242,178,60,0.6)", backgroundColor: "rgba(242,178,60,0.10)" },
+  catChipText: { fontFamily: FONTS.bold, fontSize: 12, color: COLORS.mutedForeground },
+  catChipSmall: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: RADIUS.pill, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.secondary },
+  catChipTextSmall: { fontFamily: FONTS.bold, fontSize: 11, color: COLORS.mutedForeground },
   confirmCard: { alignSelf: "center", marginHorizontal: 24, marginBottom: 40, marginTop: "auto", backgroundColor: COLORS.card, borderRadius: RADIUS.xxxl, borderWidth: 1, borderColor: COLORS.border, padding: 24, width: "88%", alignItems: "center" },
   confirmBadge: { width: 48, height: 48, borderRadius: RADIUS.lg, alignItems: "center", justifyContent: "center" },
   confirmTitle: { marginTop: 16, fontFamily: FONTS.extra, fontSize: 18, color: COLORS.foreground },

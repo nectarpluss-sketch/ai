@@ -89,6 +89,10 @@ export default function Library() {
               <Text style={[styles.logoutText, { color: COLORS.primary }]}>Admin</Text>
             </Pressable>
           )}
+          <Pressable testID="open-upgrade" onPress={() => router.push("/upgrade")} style={[styles.logoutBtn, { borderColor: "rgba(52,203,206,0.5)" }]}>
+            <Feather name="zap" size={15} color={COLORS.accent} />
+            <Text style={[styles.logoutText, { color: COLORS.accent }]}>ترقية</Text>
+          </Pressable>
           <Pressable testID="logout-button" onPress={logout} style={styles.logoutBtn}>
             <Feather name="log-out" size={15} color={COLORS.destructive} />
             <Text style={styles.logoutText}>خروج</Text>

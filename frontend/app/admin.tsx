@@ -10,13 +10,14 @@ import { COLORS, BRAND_GRADIENT, FONTS, RADIUS, glowShadow, panelShadow } from "
 import { useAuth } from "@/src/context/AuthContext";
 import { api } from "@/src/api/client";
 
-type Tab = "stats" | "users" | "generations" | "settings" | "logs";
+type Tab = "stats" | "users" | "generations" | "subscriptions" | "payments" | "settings" | "logs";
 
 export default function AdminDashboard() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { user, logout } = useAuth();
   const [tab, setTab] = useState<Tab>("stats");
+  const [pendingSubs, setPendingSubs] = useState<number>(0);
 
   // guard non-admins
   useEffect(() => {
@@ -24,6 +25,22 @@ export default function AdminDashboard() {
       router.replace("/");
     }
   }, [user, router]);
+
+  // Poll pending subscription count so the badge stays fresh.
+  const loadPendingCount = useCallback(async () => {
+    try {
+      const list = await api<any[]>("/api/admin/subscription-requests?status=pending&limit=200");
+      setPendingSubs(list.length);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+  useEffect(() => {
+    if (user?.role !== "admin") return;
+    loadPendingCount();
+    const t = setInterval(loadPendingCount, 30000);
+    return () => clearInterval(t);
+  }, [user, loadPendingCount]);
 
   if (!user) {
     return <Screen><View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}><ActivityIndicator color={COLORS.primary} /></View></Screen>;
@@ -54,6 +71,8 @@ export default function AdminDashboard() {
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tabsRow}>
           <TabPill id="stats" active={tab === "stats"} label="الإحصائيات" icon="bar-chart-2" onPress={() => setTab("stats")} />
           <TabPill id="users" active={tab === "users"} label="المستخدمون" icon="users" onPress={() => setTab("users")} />
+          <TabPill id="subscriptions" active={tab === "subscriptions"} label="طلبات الاشتراك" icon="credit-card" onPress={() => setTab("subscriptions")} badge={pendingSubs} />
+          <TabPill id="payments" active={tab === "payments"} label="إعدادات الدفع" icon="dollar-sign" onPress={() => setTab("payments")} />
           <TabPill id="generations" active={tab === "generations"} label="عمليات الذكاء" icon="cpu" onPress={() => setTab("generations")} />
           <TabPill id="settings" active={tab === "settings"} label="الإعدادات" icon="settings" onPress={() => setTab("settings")} />
           <TabPill id="logs" active={tab === "logs"} label="السجلات" icon="file-text" onPress={() => setTab("logs")} />
@@ -63,6 +82,8 @@ export default function AdminDashboard() {
       <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 8, paddingBottom: insets.bottom + 40 }} showsVerticalScrollIndicator={false}>
         {tab === "stats" && <StatsTab />}
         {tab === "users" && <UsersTab />}
+        {tab === "subscriptions" && <SubscriptionsTab onCountChange={setPendingSubs} />}
+        {tab === "payments" && <PaymentsTab />}
         {tab === "generations" && <GenerationsTab />}
         {tab === "settings" && <SettingsTab />}
         {tab === "logs" && <LogsTab />}
@@ -71,13 +92,16 @@ export default function AdminDashboard() {
   );
 }
 
-function TabPill({ id, label, icon, active, onPress }: { id: string; label: string; icon: any; active: boolean; onPress: () => void }) {
+function TabPill({ id, label, icon, active, onPress, badge = 0 }: { id: string; label: string; icon: any; active: boolean; onPress: () => void; badge?: number }) {
   if (active) {
     return (
       <Pressable testID={`admin-tab-${id}`} onPress={onPress}>
         <LinearGradient colors={BRAND_GRADIENT} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={[styles.pill, glowShadow]}>
           <Feather name={icon} size={14} color={COLORS.primaryForeground} />
           <Text style={[styles.pillText, { color: COLORS.primaryForeground }]}>{label}</Text>
+          {badge > 0 && (
+            <View style={styles.badgeActive}><Text style={styles.badgeText}>{badge}</Text></View>
+          )}
         </LinearGradient>
       </Pressable>
     );
@@ -86,6 +110,9 @@ function TabPill({ id, label, icon, active, onPress }: { id: string; label: stri
     <Pressable testID={`admin-tab-${id}`} onPress={onPress} style={styles.pillInactive}>
       <Feather name={icon} size={14} color={COLORS.mutedForeground} />
       <Text style={[styles.pillText, { color: COLORS.mutedForeground }]}>{label}</Text>
+      {badge > 0 && (
+        <View style={styles.badge}><Text style={styles.badgeText}>{badge}</Text></View>
+      )}
     </Pressable>
   );
 }
@@ -238,6 +265,236 @@ function GenerationsTab() {
   );
 }
 
+// ---------------- SUBSCRIPTIONS ----------------
+type SubReq = {
+  id: string; user_id: string; user_email?: string; plan_code: string; plan_name: string;
+  price_usd: number; credits: number; duration_days: number; name: string; whatsapp: string;
+  notes?: string; status: "pending" | "approved" | "rejected"; created_at: string;
+  admin_notes?: string; approved_at?: string; rejected_at?: string;
+};
+
+const SUB_FILTERS: { id: SubReq["status"] | "all"; label: string }[] = [
+  { id: "pending", label: "معلّقة" },
+  { id: "approved", label: "مقبولة" },
+  { id: "rejected", label: "مرفوضة" },
+  { id: "all", label: "الكل" },
+];
+
+function SubscriptionsTab({ onCountChange }: { onCountChange: (n: number) => void }) {
+  const [status, setStatus] = useState<SubReq["status"] | "all">("pending");
+  const [rows, setRows] = useState<SubReq[]>([]);
+  const [busy, setBusy] = useState(true);
+  const [err, setErr] = useState<string | null>(null);
+  const [acting, setActing] = useState<string | null>(null);
+  const [rejectForId, setRejectForId] = useState<string | null>(null);
+  const [rejectNote, setRejectNote] = useState<string>("");
+
+  const load = useCallback(async () => {
+    try {
+      setBusy(true);
+      const qs = status === "all" ? "" : `?status=${status}`;
+      const list = await api<SubReq[]>(`/api/admin/subscription-requests${qs}`);
+      setRows(list);
+      // refresh header badge based on current pending count
+      const pendingList = status === "pending" ? list : await api<SubReq[]>("/api/admin/subscription-requests?status=pending&limit=200");
+      onCountChange(pendingList.length);
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }, [status, onCountChange]);
+  useEffect(() => { load(); }, [load]);
+
+  const approve = async (id: string) => {
+    if (acting) return;
+    try {
+      setActing(id);
+      await api(`/api/admin/subscription-requests/${id}/approve`, { method: "POST", body: JSON.stringify({ notes: "" }) });
+      await load();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setActing(null);
+    }
+  };
+  const reject = async (id: string) => {
+    if (acting) return;
+    try {
+      setActing(id);
+      await api(`/api/admin/subscription-requests/${id}/reject`, { method: "POST", body: JSON.stringify({ notes: rejectNote }) });
+      setRejectForId(null);
+      setRejectNote("");
+      await load();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setActing(null);
+    }
+  };
+
+  return (
+    <View>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 12 }}>
+        {SUB_FILTERS.map((f) => {
+          const active = f.id === status;
+          return (
+            <Pressable key={f.id} testID={`sub-filter-${f.id}`} onPress={() => setStatus(f.id)} style={[styles.option, active && styles.optionActive, { minWidth: 84 }]}>
+              <Text style={[styles.optionText, active && styles.optionTextActive]}>{f.label}</Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+
+      {err && <View style={styles.errorBox}><Text style={styles.errorText}>{err}</Text></View>}
+      {busy && <ActivityIndicator color={COLORS.primary} style={{ marginTop: 20 }} />}
+
+      {!busy && rows.length === 0 && (
+        <View style={[styles.userCard, panelShadow, { alignItems: "center" }]}>
+          <Feather name="inbox" size={20} color={COLORS.mutedForeground} />
+          <Text style={[styles.userMeta, { marginTop: 8, textAlign: "center" }]}>لا توجد طلبات في هذه الحالة.</Text>
+        </View>
+      )}
+
+      {rows.map((r) => (
+        <View key={r.id} style={[styles.userCard, panelShadow]} testID={`sub-req-${r.id}`}>
+          <View style={styles.userHead}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.userEmail}>{r.name} · {r.plan_name}</Text>
+              <Text style={styles.userMeta}>{r.user_email || r.user_id}</Text>
+              <Text style={styles.userMeta}>واتساب: {r.whatsapp}</Text>
+              <Text style={styles.userMeta}>${r.price_usd} · {r.credits.toLocaleString()} نقطة · {r.duration_days} يوم</Text>
+              <Text style={styles.userMeta}>{new Date(r.created_at).toLocaleString("ar")}</Text>
+              {r.notes ? <Text style={[styles.userMeta, { color: COLORS.foreground }]}>ملاحظات: {r.notes}</Text> : null}
+            </View>
+            <View style={[styles.creditsBadge, r.status === "approved" ? { backgroundColor: "rgba(52,203,206,0.14)" } : r.status === "rejected" ? { backgroundColor: "rgba(225,75,59,0.14)" } : null]}>
+              <Feather name={r.status === "approved" ? "check" : r.status === "rejected" ? "x" : "clock"} size={12} color={r.status === "approved" ? COLORS.accent : r.status === "rejected" ? "#FCA5A5" : COLORS.primary} />
+              <Text style={[styles.creditsText, r.status === "approved" && { color: COLORS.accent }, r.status === "rejected" && { color: "#FCA5A5" }]}>
+                {r.status === "pending" ? "معلّق" : r.status === "approved" ? "مقبول" : "مرفوض"}
+              </Text>
+            </View>
+          </View>
+
+          {r.status === "pending" && (
+            <>
+              <View style={styles.userActions}>
+                <Pressable testID={`sub-approve-${r.id}`} disabled={acting === r.id} onPress={() => approve(r.id)} style={[styles.actionSmall, { borderColor: "rgba(52,203,206,0.4)", backgroundColor: "rgba(52,203,206,0.10)" }]}>
+                  {acting === r.id ? <ActivityIndicator size="small" color={COLORS.accent} /> : <Text style={[styles.actionSmallText, { color: COLORS.accent }]}>✅ موافقة</Text>}
+                </Pressable>
+                <Pressable testID={`sub-reject-open-${r.id}`} disabled={acting === r.id} onPress={() => { setRejectForId(r.id); setRejectNote(""); }} style={[styles.actionSmall, { borderColor: "rgba(225,75,59,0.4)" }]}>
+                  <Text style={[styles.actionSmallText, { color: "#FCA5A5" }]}>❌ رفض</Text>
+                </Pressable>
+              </View>
+              {rejectForId === r.id && (
+                <View style={{ marginTop: 10 }}>
+                  <TextInput
+                    testID={`sub-reject-note-${r.id}`}
+                    value={rejectNote}
+                    onChangeText={setRejectNote}
+                    placeholder="سبب الرفض (اختياري)…"
+                    placeholderTextColor={COLORS.mutedForeground}
+                    textAlign="right"
+                    style={styles.searchInput}
+                  />
+                  <View style={{ flexDirection: "row", gap: 8, marginTop: 8 }}>
+                    <Pressable testID={`sub-reject-cancel-${r.id}`} onPress={() => setRejectForId(null)} style={[styles.actionSmall, { flex: 1, alignItems: "center" }]}>
+                      <Text style={styles.actionSmallText}>إلغاء</Text>
+                    </Pressable>
+                    <Pressable testID={`sub-reject-confirm-${r.id}`} onPress={() => reject(r.id)} disabled={acting === r.id} style={[styles.actionSmall, { flex: 1, alignItems: "center", borderColor: "rgba(225,75,59,0.4)" }]}>
+                      {acting === r.id ? <ActivityIndicator size="small" color="#FCA5A5" /> : <Text style={[styles.actionSmallText, { color: "#FCA5A5" }]}>تأكيد الرفض</Text>}
+                    </Pressable>
+                  </View>
+                </View>
+              )}
+            </>
+          )}
+          {r.admin_notes ? <Text style={[styles.userMeta, { marginTop: 8, color: "#FCA5A5" }]}>ملاحظات الإدارة: {r.admin_notes}</Text> : null}
+        </View>
+      ))}
+
+      <Pressable testID="admin-refresh-subs" onPress={load} style={[styles.actionBtn, { marginTop: 16 }]}>
+        <Feather name="refresh-cw" size={14} color={COLORS.foreground} />
+        <Text style={styles.actionText}>تحديث</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+// ---------------- PAYMENT SETTINGS ----------------
+function PaymentsTab() {
+  const [data, setData] = useState<any>(null);
+  const [busy, setBusy] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [form, setForm] = useState<any>({});
+
+  const load = useCallback(async () => {
+    try {
+      setBusy(true);
+      const d = await api<any>("/api/admin/payment-settings");
+      setData(d);
+      setForm({
+        company_name: d.company_name || "",
+        whatsapp: d.whatsapp || "",
+        instructions_ar: d.instructions_ar || "",
+        transfer_details_ar: d.transfer_details_ar || "",
+        contact_phone: d.contact_phone || "",
+      });
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const save = async () => {
+    setSaving(true); setErr(null);
+    try {
+      const d = await api<any>("/api/admin/payment-settings", { method: "PATCH", body: JSON.stringify(form) });
+      setData(d);
+    } catch (e) { setErr((e as Error).message); }
+    finally { setSaving(false); }
+  };
+
+  if (busy) return <ActivityIndicator color={COLORS.primary} style={{ marginTop: 20 }} />;
+  return (
+    <View>
+      <View style={[styles.userCard, panelShadow]}>
+        <Text style={styles.sectionTitle}>بيانات الدفع الظاهرة للمستخدم</Text>
+        <Text style={styles.settingLabel}>اسم الشركة</Text>
+        <TextInput testID="ps-company" value={form.company_name} onChangeText={(v) => setForm((f: any) => ({ ...f, company_name: v }))} textAlign="right" style={styles.searchInput} />
+
+        <Text style={styles.settingLabel}>رقم واتساب (مع كود الدولة)</Text>
+        <TextInput testID="ps-whatsapp" value={form.whatsapp} onChangeText={(v) => setForm((f: any) => ({ ...f, whatsapp: v }))} placeholder="+967XXXXXXXXX" placeholderTextColor={COLORS.mutedForeground} keyboardType="phone-pad" textAlign="right" style={styles.searchInput} />
+
+        <Text style={styles.settingLabel}>رقم اتصال إضافي</Text>
+        <TextInput testID="ps-contact" value={form.contact_phone} onChangeText={(v) => setForm((f: any) => ({ ...f, contact_phone: v }))} keyboardType="phone-pad" textAlign="right" style={styles.searchInput} />
+
+        <Text style={styles.settingLabel}>تعليمات الدفع (تظهر للمستخدم)</Text>
+        <TextInput testID="ps-instructions" value={form.instructions_ar} onChangeText={(v) => setForm((f: any) => ({ ...f, instructions_ar: v }))} multiline textAlign="right" style={[styles.searchInput, { minHeight: 90, textAlignVertical: "top" }]} />
+
+        <Text style={styles.settingLabel}>تفاصيل التحويل البنكي / محافظ رقمية</Text>
+        <TextInput testID="ps-transfer" value={form.transfer_details_ar} onChangeText={(v) => setForm((f: any) => ({ ...f, transfer_details_ar: v }))} multiline textAlign="right" style={[styles.searchInput, { minHeight: 90, textAlignVertical: "top" }]} />
+
+        {err && <View style={styles.errorBox}><Text style={styles.errorText}>{err}</Text></View>}
+
+        <Pressable testID="ps-save" onPress={save} disabled={saving} style={[styles.actionBtn, { marginTop: 16, alignSelf: "stretch", justifyContent: "center" }]}>
+          {saving ? <ActivityIndicator size="small" color={COLORS.foreground} /> : <Feather name="save" size={14} color={COLORS.foreground} />}
+          <Text style={styles.actionText}>{saving ? "جارٍ الحفظ…" : "حفظ الإعدادات"}</Text>
+        </Pressable>
+      </View>
+
+      {data && (
+        <View style={[styles.userCard, panelShadow, { marginTop: 12 }]}>
+          <Text style={styles.sectionTitle}>معاينة</Text>
+          <Text style={styles.settingMono}>{JSON.stringify(data, null, 2)}</Text>
+        </View>
+      )}
+    </View>
+  );
+}
+
 // ---------------- SETTINGS ----------------
 function SettingsTab() {
   const [s, setS] = useState<any>(null);
@@ -358,6 +615,9 @@ const styles = StyleSheet.create({
   pill: { flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 16, paddingVertical: 9, borderRadius: RADIUS.pill },
   pillInactive: { flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 16, paddingVertical: 9, borderRadius: RADIUS.pill, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.secondary },
   pillText: { fontFamily: FONTS.medium, fontSize: 13 },
+  badge: { marginLeft: 4, minWidth: 18, height: 18, borderRadius: 9, backgroundColor: "#E14B3B", alignItems: "center", justifyContent: "center", paddingHorizontal: 5 },
+  badgeActive: { marginLeft: 4, minWidth: 18, height: 18, borderRadius: 9, backgroundColor: "rgba(0,0,0,0.35)", alignItems: "center", justifyContent: "center", paddingHorizontal: 5 },
+  badgeText: { fontFamily: FONTS.bold, fontSize: 10, color: "#fff" },
   cardsWrap: { flexDirection: "row", flexWrap: "wrap", gap: 12, marginTop: 16 },
   statCard: { width: "48%", padding: 16, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.card, alignItems: "flex-end" },
   statValue: { marginTop: 8, fontFamily: FONTS.extra, fontSize: 22, color: COLORS.foreground },

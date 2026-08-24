@@ -33,7 +33,11 @@ PRICE_TTS_PER_1K_USD = 0.005
 USD_TO_CREDITS = 1000.0
 
 # ---- P-Video hard limits ----
-V_CHUNK_MAX_SECONDS = 20  # Pruna P-Video max per single request
+# Pruna's official docs cap `duration` at 10 seconds per single request. Anything
+# beyond that risks a silent "failed" status from the provider. Longer user-facing
+# durations (up to V_MAX_SECONDS) are transparently split by plan_video_chunks()
+# and merged back together with ffmpeg — see media_pipeline.py.
+V_CHUNK_MAX_SECONDS = 10  # Pruna P-Video documented safe max per single request
 V_MIN_SECONDS = 4  # product minimum
 V_MAX_SECONDS = 60  # product maximum
 
@@ -192,7 +196,12 @@ async def poll_until_done(request_id: str, timeout_s: int = 900, on_progress=Non
             if status == "completed":
                 return data.get("outputs") or []
             if status in ("failed", "cancelled", "timeout"):
-                raise RuntimeError(data.get("error") or status)
+                # Surface as much detail as WaveSpeed provides — the caller writes this to
+                # media_jobs.error so admins can see the exact provider rejection reason.
+                err = data.get("error") or data.get("message") or status
+                if isinstance(err, dict):
+                    err = err.get("message") or err.get("detail") or str(err)
+                raise RuntimeError(f"provider {status}: {err}")
             await asyncio.sleep(delay)
             delay = min(delay * 1.4, 8.0)
     raise TimeoutError("WaveSpeed task timed out")

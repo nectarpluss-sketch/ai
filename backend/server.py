@@ -31,7 +31,7 @@ import bcrypt
 import httpx
 import requests
 from bson import ObjectId
-from fastapi import FastAPI, APIRouter, Depends, HTTPException, Header, status
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, Header, Query, status
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.concurrency import run_in_threadpool
 from dotenv import load_dotenv
@@ -957,9 +957,35 @@ async def _run_video_job(job_id: str, owner: str, req: VideoCreateRequest, ref_u
         )
     except Exception as e:  # noqa: BLE001
         logger.error("video job %s failed: %s", job_id, e)
+        # Detailed audit log for admin — includes the raw provider error
+        try:
+            await db.audit_logs.insert_one({
+                "id": str(uuid.uuid4()),
+                "user_id": owner,
+                "action": "video.provider_error",
+                "meta": {
+                    "job_id": job_id,
+                    "prompt": (req.prompt or "")[:200],
+                    "duration": req.duration_seconds,
+                    "resolution": req.resolution,
+                    "aspect_ratio": req.aspect_ratio,
+                    "mode": req.mode,
+                    "error": str(e)[:600],
+                },
+                "created_at": now().isoformat(),
+            })
+        except Exception:
+            pass
+        # Friendly Arabic error to the user (no technical details leaked).
+        friendly = "تعذّر إنشاء الفيديو، يرجى المحاولة مرة أخرى."
+        raw = str(e).lower()
+        if "insufficient credits" in raw or "رصيد" in raw:
+            friendly = "رصيد الحساب لدى المزوّد غير كافٍ. يرجى التواصل مع الدعم."
+        elif "timeout" in raw or "timed out" in raw:
+            friendly = "استغرقت العملية وقتًا طويلًا. حاول بمدة أقصر أو دقّة أقل."
         await db.media_jobs.update_one(
             {"id": job_id, "owner_id": owner},
-            {"$set": {"status": "failed", "step": "error", "error": str(e)[:400], "updated_at": now().isoformat()}},
+            {"$set": {"status": "failed", "step": "error", "error": friendly, "error_detail": str(e)[:600], "updated_at": now().isoformat()}},
         )
 
 
@@ -1324,6 +1350,24 @@ DEFAULT_SETTINGS = {
     "signup_bonus_credits": 100,
 }
 
+DEFAULT_PLANS = [
+    {"code": "pro", "name": "PRO", "price_usd": 10, "credits": 4000, "duration_days": 30, "is_active": True, "order": 1,
+     "features_ar": ["4,000 نقطة شهريًا", "توليد الصور بالذكاء الاصطناعي", "تعديل الصور", "بحث الصور من الإنترنت", "توليد الفيديو والصوت العربي"]},
+    {"code": "premium", "name": "PREMIUM", "price_usd": 18, "credits": 8000, "duration_days": 30, "is_active": True, "order": 2,
+     "features_ar": ["8,000 نقطة شهريًا", "توليد الصور بالذكاء الاصطناعي", "تعديل الصور", "بحث الصور من الإنترنت", "توليد الفيديو والصوت العربي"]},
+]
+
+DEFAULT_PAYMENT_SETTINGS = {
+    "company_name": "AI M580",
+    "whatsapp": "",
+    "instructions_ar": (
+        "لتفعيل اشتراكك، تواصل معنا عبر واتساب أو حوّل قيمة الاشتراك على الحساب المذكور "
+        "ثم أرسل صورة إثبات التحويل. سيتم تفعيل الاشتراك خلال ساعات."
+    ),
+    "transfer_details_ar": "",
+    "contact_phone": "",
+}
+
 
 async def _get_settings() -> dict:
     doc = await db.app_settings.find_one({"id": "global"})
@@ -1357,6 +1401,303 @@ def _user_public(u: dict) -> dict:
         "is_active": bool(u.get("is_active", True)),
         "created_at": u.get("created_at"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Subscription system — manual payment, admin-verified.
+# Public: /plans, /payment-settings, /subscriptions/*
+# Admin:  /admin/subscription-requests/*, /admin/plans/*, /admin/payment-settings
+# CRITICAL: credits are added ONLY server-side after Admin approval.
+# ---------------------------------------------------------------------------
+def _plan_public(p: dict) -> dict:
+    return {
+        "id": p.get("id") or p.get("code"),
+        "code": p.get("code"),
+        "name": p.get("name"),
+        "price_usd": float(p.get("price_usd") or 0),
+        "credits": int(p.get("credits") or 0),
+        "duration_days": int(p.get("duration_days") or 30),
+        "features_ar": p.get("features_ar") or [],
+        "is_active": bool(p.get("is_active", True)),
+        "order": int(p.get("order") or 99),
+    }
+
+
+def _settings_public(s: dict) -> dict:
+    return {
+        "company_name": s.get("company_name") or "AI M580",
+        "whatsapp": s.get("whatsapp") or "",
+        "instructions_ar": s.get("instructions_ar") or "",
+        "transfer_details_ar": s.get("transfer_details_ar") or "",
+        "contact_phone": s.get("contact_phone") or "",
+    }
+
+
+@api_router.get("/plans")
+async def list_plans():
+    """Public plan catalog — active plans only, sorted by order."""
+    items = await db.subscription_plans.find({"is_active": True}, {"_id": 0}).sort("order", 1).to_list(50)
+    return [_plan_public(p) for p in items]
+
+
+@api_router.get("/payment-settings")
+async def get_payment_settings_public():
+    """Public payment instructions (no admin data)."""
+    s = await db.payment_settings.find_one({"id": "global"}, {"_id": 0}) or DEFAULT_PAYMENT_SETTINGS
+    return _settings_public(s)
+
+
+class SubscriptionRequestIn(BaseModel):
+    plan_code: str
+    name: str = Field(..., min_length=2, max_length=120)
+    whatsapp: str = Field(..., min_length=5, max_length=40)
+    notes: Optional[str] = ""
+
+
+@api_router.post("/subscriptions/request")
+async def create_subscription_request(body: SubscriptionRequestIn, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    plan = await db.subscription_plans.find_one({"code": body.plan_code, "is_active": True})
+    if not plan:
+        return JSONResponse({"error": "الباقة غير متاحة."}, status_code=404)
+    # Rate limit — cannot open a new pending request while one is already pending
+    existing = await db.subscription_requests.find_one({"user_id": owner, "status": "pending"})
+    if existing:
+        return JSONResponse({"error": "لديك طلب اشتراك قيد المراجعة بالفعل."}, status_code=409)
+    doc = {
+        "id": str(uuid.uuid4()),
+        "user_id": owner,
+        "user_email": user.get("email"),
+        "plan_code": plan["code"],
+        "plan_name": plan["name"],
+        "price_usd": float(plan["price_usd"]),
+        "credits": int(plan["credits"]),
+        "duration_days": int(plan["duration_days"]),
+        "name": body.name.strip(),
+        "whatsapp": body.whatsapp.strip(),
+        "notes": (body.notes or "").strip()[:500],
+        "status": "pending",
+        "created_at": now().isoformat(),
+        "updated_at": now().isoformat(),
+    }
+    await db.subscription_requests.insert_one(dict(doc))
+    await _audit(owner, "subscription.request", {"plan": plan["code"], "req_id": doc["id"]})
+    return {"id": doc["id"], "status": "pending", "message": "تم إرسال طلب الاشتراك بنجاح. سيتم التواصل معك قريبًا لتأكيد الدفع وتفعيل اشتراكك."}
+
+
+@api_router.get("/subscriptions/my")
+async def my_subscriptions(user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    reqs = await db.subscription_requests.find({"user_id": owner}, {"_id": 0}).sort("created_at", -1).to_list(50)
+    active = await db.subscriptions.find_one({"user_id": owner, "status": "active"}, {"_id": 0})
+    return {"requests": reqs, "active": active}
+
+
+# ---- Admin: subscription requests ----
+@api_router.get("/admin/subscription-requests")
+async def admin_list_subscription_requests(status_filter: Optional[str] = Query(default=None, alias="status"), limit: int = 100, _: dict = Depends(get_admin_user)):
+    q: dict = {}
+    if status_filter in ("pending", "approved", "rejected"):
+        q["status"] = status_filter
+    items = await db.subscription_requests.find(q, {"_id": 0}).sort("created_at", -1).to_list(max(1, min(500, limit)))
+    return items
+
+
+class AdminApproveIn(BaseModel):
+    notes: Optional[str] = ""
+
+
+@api_router.post("/admin/subscription-requests/{req_id}/approve")
+async def admin_approve_subscription(req_id: str, body: AdminApproveIn, admin: dict = Depends(get_admin_user)):
+    req = await db.subscription_requests.find_one({"id": req_id})
+    if not req:
+        return JSONResponse({"error": "الطلب غير موجود."}, status_code=404)
+    if req.get("status") != "pending":
+        return JSONResponse({"error": f"الطلب في حالة {req.get('status')} — لا يمكن الموافقة."}, status_code=400)
+    plan_credits = int(req.get("credits") or 0)
+    days = int(req.get("duration_days") or 30)
+    start = now()
+    end = start + timedelta(days=days)
+    try:
+        oid = ObjectId(req["user_id"])
+    except Exception:
+        return JSONResponse({"error": "معرّف مستخدم غير صالح."}, status_code=400)
+    target = await db.users.find_one({"_id": oid})
+    if not target:
+        return JSONResponse({"error": "المستخدم غير موجود."}, status_code=404)
+
+    # Atomic claim — only ONE admin can transition pending → approving. If another
+    # admin (or a duplicate click) already flipped the row, matched_count == 0 and
+    # we bail out BEFORE crediting. This prevents double-crediting on races.
+    claim = await db.subscription_requests.update_one(
+        {"id": req_id, "status": "pending"},
+        {"$set": {
+            "status": "approving",
+            "admin_id": uid(admin),
+            "admin_notes": (body.notes or "").strip()[:500],
+            "approving_at": start.isoformat(),
+            "updated_at": start.isoformat(),
+        }},
+    )
+    if claim.matched_count == 0:
+        return JSONResponse({"error": "الطلب لم يعد قيد الانتظار — قد يكون مشرف آخر عالجه للتو."}, status_code=409)
+
+    # Now safe to credit + insert subscription + finalize.
+    sub_id = str(uuid.uuid4())
+    try:
+        # Atomic increment — do NOT read-then-write balance (race-safe).
+        upd = await db.users.find_one_and_update(
+            {"_id": oid},
+            {"$inc": {"credits": plan_credits}},
+            return_document=True,
+        )
+        new_balance = int((upd or {}).get("credits", plan_credits) or plan_credits)
+        sub_doc = {
+            "id": sub_id,
+            "user_id": req["user_id"],
+            "request_id": req_id,
+            "plan_code": req["plan_code"],
+            "plan_name": req["plan_name"],
+            "credits": plan_credits,
+            "status": "active",
+            "start_at": start.isoformat(),
+            "end_at": end.isoformat(),
+            "approved_by": uid(admin),
+            "created_at": start.isoformat(),
+        }
+        await db.subscriptions.insert_one(dict(sub_doc))
+        await db.credit_transactions.insert_one({
+            "id": str(uuid.uuid4()),
+            "user_id": req["user_id"],
+            "amount": plan_credits,
+            "reason": f"subscription_{req['plan_code']}",
+            "meta": {"request_id": req_id, "admin_id": uid(admin), "subscription_id": sub_id},
+            "created_at": start.isoformat(),
+        })
+        await db.subscription_requests.update_one(
+            {"id": req_id},
+            {"$set": {
+                "status": "approved",
+                "subscription_id": sub_id,
+                "subscription_start": start.isoformat(),
+                "subscription_end": end.isoformat(),
+                "approved_at": start.isoformat(),
+                "updated_at": start.isoformat(),
+            }},
+        )
+    except Exception as e:
+        # Best-effort rollback: refund credits + unset subscription doc + reset req.
+        logger.exception("subscription approve failed after claim: %s", e)
+        try:
+            await db.users.update_one({"_id": oid}, {"$inc": {"credits": -plan_credits}})
+        except Exception:
+            pass
+        try:
+            await db.subscriptions.delete_one({"id": sub_id})
+        except Exception:
+            pass
+        await db.subscription_requests.update_one(
+            {"id": req_id},
+            {"$set": {"status": "pending", "updated_at": now().isoformat()}, "$unset": {"approving_at": ""}},
+        )
+        return JSONResponse({"error": "فشل تفعيل الاشتراك، أُلغيت العملية بأمان."}, status_code=500)
+    await _audit(uid(admin), "admin.subscription.approve", {"request_id": req_id, "user_id": req["user_id"], "plan": req["plan_code"], "credits": plan_credits})
+    return {"ok": True, "subscription_id": sub_id, "credits_added": plan_credits, "balance": new_balance, "end_at": end.isoformat()}
+
+
+@api_router.post("/admin/subscription-requests/{req_id}/reject")
+async def admin_reject_subscription(req_id: str, body: AdminApproveIn, admin: dict = Depends(get_admin_user)):
+    req = await db.subscription_requests.find_one({"id": req_id})
+    if not req:
+        return JSONResponse({"error": "الطلب غير موجود."}, status_code=404)
+    if req.get("status") != "pending":
+        return JSONResponse({"error": f"الطلب في حالة {req.get('status')} — لا يمكن الرفض."}, status_code=400)
+    # Atomic claim — only ONE admin can transition pending → rejected.
+    upd = await db.subscription_requests.update_one(
+        {"id": req_id, "status": "pending"},
+        {"$set": {
+            "status": "rejected",
+            "admin_id": uid(admin),
+            "admin_notes": (body.notes or "").strip()[:500],
+            "rejected_at": now().isoformat(),
+            "updated_at": now().isoformat(),
+        }},
+    )
+    if upd.matched_count == 0:
+        return JSONResponse({"error": "الطلب لم يعد قيد الانتظار — قد يكون مشرف آخر عالجه للتو."}, status_code=409)
+    await _audit(uid(admin), "admin.subscription.reject", {"request_id": req_id, "user_id": req.get("user_id"), "reason": body.notes})
+    return {"ok": True}
+
+
+# ---- Admin: plan management ----
+class PlanIn(BaseModel):
+    code: str
+    name: str
+    price_usd: float = Field(..., ge=0)
+    credits: int = Field(..., ge=0)
+    duration_days: int = Field(default=30, ge=1)
+    features_ar: Optional[List[str]] = None
+    is_active: bool = True
+    order: int = 99
+
+
+@api_router.get("/admin/plans")
+async def admin_list_plans(_: dict = Depends(get_admin_user)):
+    items = await db.subscription_plans.find({}, {"_id": 0}).sort("order", 1).to_list(100)
+    return [_plan_public(p) for p in items]
+
+
+@api_router.post("/admin/plans")
+async def admin_create_plan(body: PlanIn, admin: dict = Depends(get_admin_user)):
+    existing = await db.subscription_plans.find_one({"code": body.code})
+    if existing:
+        return JSONResponse({"error": "كود الباقة موجود بالفعل."}, status_code=409)
+    doc = {"id": body.code, **body.dict(), "created_at": now().isoformat()}
+    await db.subscription_plans.insert_one(dict(doc))
+    await _audit(uid(admin), "admin.plan.create", {"code": body.code})
+    return _plan_public(doc)
+
+
+@api_router.patch("/admin/plans/{code}")
+async def admin_update_plan(code: str, body: PlanIn, admin: dict = Depends(get_admin_user)):
+    updates = {k: v for k, v in body.dict().items() if v is not None and k != "code"}
+    res = await db.subscription_plans.update_one({"code": code}, {"$set": updates})
+    if res.matched_count == 0:
+        return JSONResponse({"error": "الباقة غير موجودة."}, status_code=404)
+    await _audit(uid(admin), "admin.plan.update", {"code": code, "fields": list(updates.keys())})
+    doc = await db.subscription_plans.find_one({"code": code}, {"_id": 0})
+    return _plan_public(doc)
+
+
+@api_router.delete("/admin/plans/{code}")
+async def admin_delete_plan(code: str, admin: dict = Depends(get_admin_user)):
+    await db.subscription_plans.delete_one({"code": code})
+    await _audit(uid(admin), "admin.plan.delete", {"code": code})
+    return {"ok": True}
+
+
+# ---- Admin: payment settings ----
+class PaymentSettingsIn(BaseModel):
+    company_name: Optional[str] = None
+    whatsapp: Optional[str] = None
+    instructions_ar: Optional[str] = None
+    transfer_details_ar: Optional[str] = None
+    contact_phone: Optional[str] = None
+
+
+@api_router.get("/admin/payment-settings")
+async def admin_get_payment_settings(_: dict = Depends(get_admin_user)):
+    s = await db.payment_settings.find_one({"id": "global"}, {"_id": 0}) or {"id": "global", **DEFAULT_PAYMENT_SETTINGS}
+    return s
+
+
+@api_router.patch("/admin/payment-settings")
+async def admin_update_payment_settings(body: PaymentSettingsIn, admin: dict = Depends(get_admin_user)):
+    updates = {k: v for k, v in body.dict().items() if v is not None}
+    updates["updated_at"] = now().isoformat()
+    await db.payment_settings.update_one({"id": "global"}, {"$set": updates}, upsert=True)
+    await _audit(uid(admin), "admin.payment_settings.update", {"fields": list(updates.keys())})
+    return await admin_get_payment_settings(admin)
 
 
 @api_router.get("/admin/stats")
@@ -1721,6 +2062,17 @@ async def _startup():
                     logger.info("admin ensured: %s (%s)", admin_email, updates)
     except Exception as e:  # noqa: BLE001
         logger.warning("admin seed: %s", e)
+    # Seed default subscription plans if collection empty
+    try:
+        if await db.subscription_plans.count_documents({}) == 0:
+            for p in DEFAULT_PLANS:
+                await db.subscription_plans.insert_one({"id": p["code"], **p, "created_at": now().isoformat()})
+        # Seed default payment settings
+        if not await db.payment_settings.find_one({"id": "global"}):
+            await db.payment_settings.insert_one({"id": "global", **DEFAULT_PAYMENT_SETTINGS, "updated_at": now().isoformat()})
+    except Exception as e:  # noqa: BLE001
+        logger.warning("subscription seed: %s", e)
+
     try:
         await run_in_threadpool(_init_storage)
         logger.info("object storage initialised")
