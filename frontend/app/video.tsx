@@ -17,7 +17,15 @@ import { useAuth } from "@/src/context/AuthContext";
 import { api, mediaUrl } from "@/src/api/client";
 
 type Phase = "idle" | "preparing" | "planning" | "generating_video" | "downloading_video" | "merging_video" | "generating_voiceover" | "merging_audio" | "ready" | "error";
-type SavedPrompt = { id: string; title: string; text: string };
+type SavedPrompt = { id: string; title: string; text: string; category?: string };
+
+const CATEGORY_LABELS: Record<string, string> = {
+  all: "الكل",
+  cinematic: "سينمائي",
+  cartoon: "كرتوني",
+  ads: "إعلاني",
+  general: "عام",
+};
 
 const RATIOS = [
   { id: "9:16", label: "٩:١٦ عمودي", ar: 9 / 16 },
@@ -57,6 +65,8 @@ export default function VideoPage() {
   // Prompt library
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [savedPrompts, setSavedPrompts] = useState<SavedPrompt[]>([]);
+  const [libraryCategory, setLibraryCategory] = useState<string>("all");
+  const [saveCategory, setSaveCategory] = useState<string>("general");
 
   // Voice sample
   const [sampleUrl, setSampleUrl] = useState<string | null>(null);
@@ -239,7 +249,7 @@ export default function VideoPage() {
   const saveCurrent = async () => {
     if (prompt.trim().length < 3) return;
     try {
-      const res = await api<SavedPrompt>("/api/prompts", { method: "POST", body: JSON.stringify({ text: prompt, title: prompt.slice(0, 40) }) });
+      const res = await api<SavedPrompt>("/api/prompts", { method: "POST", body: JSON.stringify({ text: prompt, title: prompt.slice(0, 40), category: saveCategory }) });
       setSavedPrompts((s) => [res, ...s]);
     } catch (e) { setError((e as Error).message); }
   };
@@ -347,6 +357,15 @@ export default function VideoPage() {
               <Text style={styles.estimateText}>
                 التكلفة التقديرية: {estimate.total} نقطة{estimate.chunks.length > 1 ? ` — ${estimate.chunks.length} مقاطع` : ""}
                 {typeof user?.credits === "number" ? ` · رصيدك: ${user.credits}` : ""}
+              </Text>
+            </View>
+          )}
+
+          {estimate && !estimate.sufficient && typeof user?.credits === "number" && (
+            <View style={styles.insufficientBox} testID="video-insufficient">
+              <Feather name="alert-circle" size={14} color="#FCA5A5" />
+              <Text style={styles.insufficientText}>
+                الرصيد غير كافٍ — تحتاج إلى {Math.max(0, estimate.total - user.credits)} نقطة إضافية.
               </Text>
             </View>
           )}
@@ -496,6 +515,8 @@ const styles = StyleSheet.create({
   sampleText: { fontFamily: FONTS.bold, fontSize: 12, color: COLORS.foreground },
   estimateBox: { marginTop: 16, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: "rgba(52,203,206,0.3)", backgroundColor: "rgba(52,203,206,0.08)", padding: 12 },
   estimateText: { fontFamily: FONTS.medium, fontSize: 12, color: COLORS.accent, textAlign: "right" },
+  insufficientBox: { marginTop: 8, flexDirection: "row", alignItems: "center", gap: 6, borderRadius: RADIUS.md, borderWidth: 1, borderColor: "rgba(225,75,59,0.35)", backgroundColor: "rgba(225,75,59,0.10)", paddingHorizontal: 10, paddingVertical: 8 },
+  insufficientText: { flex: 1, fontFamily: FONTS.medium, fontSize: 12, color: "#FCA5A5", textAlign: "right" },
   errorBox: { marginTop: 16, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: "rgba(225,75,59,0.4)", backgroundColor: COLORS.destructiveBg, padding: 16 },
   errorText: { fontFamily: FONTS.medium, fontSize: 13, color: "#FCA5A5", textAlign: "right" },
   settingsBtn: { marginTop: 12, alignSelf: "flex-end", borderRadius: RADIUS.md, borderWidth: 1, borderColor: COLORS.border, paddingHorizontal: 14, paddingVertical: 8 },

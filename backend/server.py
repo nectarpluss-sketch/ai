@@ -198,6 +198,38 @@ async def _audit(user_id: Optional[str], action: str, meta: Optional[dict] = Non
         logger.warning("audit log failed: %s", e)
 
 
+# ---------------------------------------------------------------------------
+# Rate limit — sliding-window per-user counter for expensive endpoints.
+# Prevents abuse (spam generation, credit-drain from parallel requests).
+# ---------------------------------------------------------------------------
+_RATE_LIMITS: dict[str, tuple[int, int]] = {
+    # bucket -> (max_events, window_seconds)
+    "image_generate": (30, 60),      # 30 images per minute
+    "video_generate": (10, 60),      # 10 video jobs per minute
+    "voice_sample": (20, 60),        # 20 samples per minute
+    "prompt_write": (60, 60),        # 60 prompt saves per minute
+}
+
+
+async def _rate_limit(user: dict, bucket: str) -> None:
+    """Raise HTTPException(429) if the caller exceeds the configured budget.
+    Admins are exempt. Uses a Mongo TTL-collection window."""
+    if user.get("role") == "admin":
+        return
+    max_events, window = _RATE_LIMITS.get(bucket, (60, 60))
+    owner = uid(user)
+    since = now() - timedelta(seconds=window)
+    count = await db.rate_events.count_documents({"owner_id": owner, "bucket": bucket, "created_at": {"$gte": since.isoformat()}})
+    if count >= max_events:
+        raise HTTPException(status_code=429, detail=f"تجاوزت الحد المسموح ({max_events}/{window}ث). حاول لاحقًا.")
+    await db.rate_events.insert_one({
+        "owner_id": owner,
+        "bucket": bucket,
+        "created_at": now().isoformat(),
+        "expires_at": (now() + timedelta(seconds=window * 3)),  # TTL cleanup
+    })
+
+
 def uid(user: dict) -> str:
     return str(user["_id"])
 
@@ -491,12 +523,19 @@ async def media_estimate(body: dict, user: dict = Depends(get_current_user)):
 class PromptIn(BaseModel):
     text: str = Field(..., min_length=3, max_length=2000)
     title: Optional[str] = ""
+    category: Optional[str] = "general"  # "cinematic" | "cartoon" | "ads" | "general"
+
+
+PROMPT_CATEGORIES = {"cinematic", "cartoon", "ads", "general"}
 
 
 @api_router.get("/prompts")
-async def list_prompts(user: dict = Depends(get_current_user)):
+async def list_prompts(category: Optional[str] = None, user: dict = Depends(get_current_user)):
     owner = uid(user)
-    items = await db.prompts.find({"owner_id": owner}, {"_id": 0}).sort("updated_at", -1).to_list(200)
+    q: dict = {"owner_id": owner}
+    if category and category in PROMPT_CATEGORIES:
+        q["category"] = category
+    items = await db.prompts.find(q, {"_id": 0}).sort("updated_at", -1).to_list(200)
     return items
 
 
@@ -506,12 +545,14 @@ async def create_prompt(body: PromptIn, user: dict = Depends(get_current_user)):
     text = body.text.strip()
     if len(text) < 3:
         return JSONResponse({"error": "النص قصير جدًا."}, status_code=400)
+    category = body.category if body.category in PROMPT_CATEGORIES else "general"
     ts = now().isoformat()
     doc = {
         "id": str(uuid.uuid4()),
         "owner_id": owner,
         "title": (body.title or text[:40]).strip(),
         "text": text,
+        "category": category,
         "created_at": ts,
         "updated_at": ts,
     }
@@ -525,9 +566,10 @@ async def update_prompt(prompt_id: str, body: PromptIn, user: dict = Depends(get
     text = body.text.strip()
     if len(text) < 3:
         return JSONResponse({"error": "النص قصير جدًا."}, status_code=400)
+    category = body.category if body.category in PROMPT_CATEGORIES else "general"
     res = await db.prompts.update_one(
         {"id": prompt_id, "owner_id": owner},
-        {"$set": {"text": text, "title": (body.title or text[:40]).strip(), "updated_at": now().isoformat()}},
+        {"$set": {"text": text, "title": (body.title or text[:40]).strip(), "category": category, "updated_at": now().isoformat()}},
     )
     if res.matched_count == 0:
         return JSONResponse({"error": "لم يتم العثور على النص."}, status_code=404)
@@ -537,7 +579,9 @@ async def update_prompt(prompt_id: str, body: PromptIn, user: dict = Depends(get
 @api_router.delete("/prompts/{prompt_id}")
 async def delete_prompt(prompt_id: str, user: dict = Depends(get_current_user)):
     owner = uid(user)
-    await db.prompts.delete_one({"id": prompt_id, "owner_id": owner})
+    res = await db.prompts.delete_one({"id": prompt_id, "owner_id": owner})
+    if res.deleted_count == 0:
+        return JSONResponse({"error": "لم يتم العثور على النص."}, status_code=404)
     return {"ok": True}
 
 
@@ -558,6 +602,10 @@ class VoiceSampleIn(BaseModel):
 @api_router.post("/media/voice-sample")
 async def voice_sample(body: VoiceSampleIn, user: dict = Depends(get_current_user)):
     owner = uid(user)
+    try:
+        await _rate_limit(user, "voice_sample")
+    except HTTPException as e:
+        return JSONResponse({"error": e.detail}, status_code=e.status_code)
     voice_key = body.voice_key if body.voice_key in wavespeed.AR_VOICES else "female_nour"
     text = SAMPLE_TEXTS.get(voice_key) or SAMPLE_TEXTS["female_nour"]
     cost = wavespeed.cost_tts_chars(text)
@@ -588,6 +636,10 @@ async def generate_image(req: ImageRequest, user: dict = Depends(get_current_use
     prompt = (req.prompt or "").strip()
     if len(prompt) < 3:
         return JSONResponse({"error": "اكتب وصفًا للصورة أولًا."}, status_code=400)
+    try:
+        await _rate_limit(user, "image_generate")
+    except HTTPException as e:
+        return JSONResponse({"error": e.detail}, status_code=e.status_code)
     cost = wavespeed.cost_image()
     try:
         await _require_credits(user, cost)
@@ -647,6 +699,144 @@ async def upload_image(body: ImageUploadIn, user: dict = Depends(get_current_use
     record = {"id": str(uuid.uuid4()), "owner_id": owner, "prompt": "", "storage_path": path, "mime": mime, "cost": 0, "created_at": now().isoformat(), "uploaded": True}
     await db.images.insert_one(dict(record))
     return {"id": record["id"], "url": f"/api/files/{path}", "created_at": record["created_at"]}
+
+
+# ---------------------------------------------------------------------------
+# Image editing (Image-to-Image) via Gemini Nano Banana — GPT_IMAGE_1 alternative
+# routes through the Emergent LLM Key. Cheaper + preserves the reference image's
+# subject when the edit prompt only asks for a partial change.
+# ---------------------------------------------------------------------------
+class ImageEditIn(BaseModel):
+    image_id: str
+    instruction: str = Field(..., min_length=3, max_length=1200)
+
+
+@api_router.post("/images/edit")
+async def edit_image(body: ImageEditIn, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    try:
+        await _rate_limit(user, "image_generate")
+    except HTTPException as e:
+        return JSONResponse({"error": e.detail}, status_code=e.status_code)
+    ref = await db.images.find_one({"id": body.image_id, "owner_id": owner})
+    if not ref:
+        return JSONResponse({"error": "الصورة المرجعية غير موجودة."}, status_code=404)
+    # Gemini image editing costs ~= same as our WaveSpeed T2I rate → 5 credits
+    cost = wavespeed.cost_image()
+    try:
+        await _require_credits(user, cost)
+    except HTTPException as e:
+        return JSONResponse({"error": e.detail}, status_code=e.status_code)
+    try:
+        raw_ref, mime = await run_in_threadpool(_get_object, ref["storage_path"])
+    except Exception as e:  # noqa: BLE001
+        logger.error("read ref image failed: %s", e)
+        return JSONResponse({"error": "تعذّر قراءة الصورة."}, status_code=502)
+    b64_ref = base64.b64encode(raw_ref).decode("ascii")
+
+    instr = body.instruction.strip()
+    edit_prompt = (
+        f"عدّل الصورة المرفقة وفق الطلب التالي مع الحفاظ الكامل على الشخص، الملامح، "
+        f"الوضعية، والعناصر الأخرى قدر الإمكان. الطلب: {instr}"
+    )
+    try:
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"edit-{uuid.uuid4()}",
+            system_message="You are an expert image editor. Follow the user's edit instruction precisely while keeping the rest of the image untouched.",
+        ).with_model("gemini", IMAGE_MODEL).with_params(modalities=["image", "text"])
+        _text, images = await chat.send_message_multimodal_response(
+            UserMessage(text=edit_prompt, file_contents=[ImageContent(b64_ref)])
+        )
+        if not images:
+            return JSONResponse({"error": "تعذّر تعديل الصورة. حاول بصياغة مختلفة."}, status_code=502)
+        img = images[0]
+        raw = base64.b64decode(img["data"])
+        out_mime = img.get("mime_type", "image/png")
+    except Exception as e:  # noqa: BLE001
+        logger.error("image edit failed: %s", e)
+        return JSONResponse({"error": "تعذّر تعديل الصورة."}, status_code=502)
+
+    ext = "png" if "png" in out_mime else ("jpg" if "jpe" in out_mime else "webp" if "webp" in out_mime else "png")
+    path = f"{APP_NAME}/uploads/{owner}/{uuid.uuid4()}.{ext}"
+    await run_in_threadpool(_put_object, path, raw, out_mime)
+    await _deduct_credits(owner, cost, "image_edit", {"source_image_id": body.image_id, "instruction": instr[:200]})
+    rec = {
+        "id": str(uuid.uuid4()),
+        "owner_id": owner,
+        "prompt": instr,
+        "storage_path": path,
+        "mime": out_mime,
+        "cost": cost,
+        "model": "gemini-3.1-flash-image-preview",
+        "source_image_id": body.image_id,
+        "kind": "edit",
+        "created_at": now().isoformat(),
+    }
+    await db.images.insert_one(dict(rec))
+    return {"id": rec["id"], "url": f"/api/files/{path}", "prompt": instr, "created_at": rec["created_at"], "cost": cost, "model": rec["model"]}
+
+
+# ---------------------------------------------------------------------------
+# Image Search — real internet images (independent of AI generation).
+# Uses DuckDuckGo Images (free, no key). Runs on the backend so the frontend
+# never sees external endpoints or API keys. Free operation — 0 credits.
+# ---------------------------------------------------------------------------
+class ImageSearchIn(BaseModel):
+    query: str = Field(..., min_length=2, max_length=200)
+    limit: int = Field(default=20, ge=1, le=50)
+
+
+@api_router.post("/images/search")
+async def image_search(body: ImageSearchIn, user: dict = Depends(get_current_user)):
+    """Search the public internet for real images matching a query. This is NOT AI
+    generation — no images are created; existing images from the web are returned
+    with their source URLs so the user can decide what to do."""
+    try:
+        await _rate_limit(user, "image_generate")
+    except HTTPException as e:
+        return JSONResponse({"error": e.detail}, status_code=e.status_code)
+    query = body.query.strip()
+    limit = max(1, min(50, int(body.limit)))
+    # DuckDuckGo image search: two-step: get vqd token, then hit i.js
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20, connect=10), follow_redirects=True) as c:
+            r = await c.post("https://duckduckgo.com/", data={"q": query}, headers={"User-Agent": "Mozilla/5.0"})
+            m = re.search(r"vqd=['\"]([\d\-]+)['\"]", r.text)
+            if not m:
+                m = re.search(r"vqd=([\d\-]+)&", r.text)
+            if not m:
+                return JSONResponse({"error": "تعذّر تنفيذ البحث."}, status_code=502)
+            vqd = m.group(1)
+            r2 = await c.get(
+                "https://duckduckgo.com/i.js",
+                params={"l": "ar-ye", "o": "json", "q": query, "vqd": vqd, "p": "1", "f": ",,,,,,", "s": "0", "u": "bing", "ia": "images"},
+                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://duckduckgo.com/"},
+            )
+            data = r2.json()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("image search failed: %s", e)
+        return JSONResponse({"error": "تعذّر تنفيذ البحث."}, status_code=502)
+    results = data.get("results") or []
+    out = []
+    for item in results[:limit]:
+        out.append({
+            "url": item.get("image"),
+            "thumbnail": item.get("thumbnail"),
+            "title": item.get("title"),
+            "source_url": item.get("url"),
+            "source": item.get("source"),
+            "width": item.get("width"),
+            "height": item.get("height"),
+        })
+    await db.audit_logs.insert_one({
+        "id": str(uuid.uuid4()),
+        "user_id": uid(user),
+        "action": "image_search",
+        "meta": {"query": query[:200], "count": len(out)},
+        "created_at": now().isoformat(),
+    })
+    return {"query": query, "count": len(out), "results": out, "cost": 0}
 
 
 @api_router.get("/images")
@@ -781,6 +971,10 @@ async def create_video(req: VideoCreateRequest, user: dict = Depends(get_current
         return JSONResponse({"error": "اكتب وصفًا للفيديو أولًا."}, status_code=400)
     if len(prompt) > 2000:
         return JSONResponse({"error": "الوصف طويل جدًا."}, status_code=400)
+    try:
+        await _rate_limit(user, "video_generate")
+    except HTTPException as e:
+        return JSONResponse({"error": e.detail}, status_code=e.status_code)
 
     # Consult admin settings for defaults + max clamp
     settings = await _get_settings()
@@ -1279,6 +1473,36 @@ async def admin_delete_user(user_id: str, admin: dict = Depends(get_admin_user))
     return {"ok": True}
 
 
+@api_router.get("/admin/finance")
+async def admin_finance(_: dict = Depends(get_admin_user)):
+    """WaveSpeed cost breakdown + rough margin from real deductions."""
+    total_image_usd = 0.0
+    total_video_usd = 0.0
+    total_sample_usd = 0.0
+    async for i in db.images.find({}, {"cost": 1, "_id": 0}):
+        total_image_usd += int(i.get("cost", 0) or 0) / wavespeed.USD_TO_CREDITS
+    async for v in db.videos.find({}, {"cost": 1, "_id": 0}):
+        total_video_usd += int(v.get("cost", 0) or 0) / wavespeed.USD_TO_CREDITS
+    async for t in db.credit_transactions.find({"reason": "voice_sample"}, {"amount": 1, "_id": 0}):
+        total_sample_usd += abs(int(t.get("amount", 0) or 0)) / wavespeed.USD_TO_CREDITS
+    credits_deducted = 0
+    async for row in db.credit_transactions.find({"amount": {"$lt": 0}}, {"amount": 1, "_id": 0}):
+        credits_deducted += abs(int(row.get("amount", 0) or 0))
+    total_wavespeed_usd = round(total_image_usd + total_video_usd + total_sample_usd, 4)
+    return {
+        "wavespeed_cost_usd": total_wavespeed_usd,
+        "wavespeed_breakdown_usd": {
+            "images": round(total_image_usd, 4),
+            "videos": round(total_video_usd, 4),
+            "voice_samples": round(total_sample_usd, 4),
+        },
+        "credits_deducted_total": credits_deducted,
+        "credits_deducted_usd_equivalent": round(credits_deducted / wavespeed.USD_TO_CREDITS, 4),
+        "note": "credits_deducted ≈ real WaveSpeed cost at 1 credit = $0.001 pass-through. Adjust once you set a sell price.",
+    }
+
+
+
 @api_router.get("/admin/logs")
 async def admin_logs(limit: int = 200, _: dict = Depends(get_admin_user)):
     limit = max(1, min(1000, limit))
@@ -1459,6 +1683,9 @@ async def _startup():
         await db.images.create_index([("owner_id", 1), ("created_at", -1)])
         await db.videos.create_index([("owner_id", 1), ("created_at", -1)])
         await db.videos.create_index("job_id")
+        await db.rate_events.create_index("expires_at", expireAfterSeconds=0)
+        await db.prompts.create_index([("owner_id", 1), ("updated_at", -1)])
+        await db.credit_transactions.create_index([("user_id", 1), ("created_at", -1)])
     except Exception as e:  # noqa: BLE001
         logger.warning("index setup: %s", e)
     # Seed initial admin
