@@ -1,0 +1,42 @@
+{
+  "summary": "Iteration 4 — 29/29 new backend tests PASSED + 6/6 iteration_3 billing-safety regression PASSED (35/35 total). (1) PROMPT LIBRARY: full CRUD verified as normal user — POST returns {id,title,text,created_at,updated_at,owner_id}, GET lists it, PATCH → {ok:true}, GET reflects the update, DELETE → {ok:true}, GET no longer contains it. 2-char text is rejected (Pydantic min_length=3 → 422 — server does NOT reach the custom 400 Arabic branch on server.py:508 because validation fires first; not a bug, still safely rejected). PATCH on non-existent id → 404. Cross-user isolation confirmed: user A cannot see, delete, or PATCH user B's prompts (PATCH → 404, DELETE returns ok:true but B's row survives — server.py:540 issues delete_one scoped by owner_id which is correct). All 4 /api/prompts routes return 401 without a Bearer token. (2) VOICE SAMPLE (/api/media/voice-sample): admin call with voice_key=female_nour → 402 with body {\"error\": \"رصيد ...\"} as expected (WaveSpeed account at $0); male_omar → same 402+Arabic; invalid voice_key 'xxx_invalid' → server silently falls back to female_nour and STILL 402 (never 500 — confirmed no crash); 401 without auth; static source review confirms voice_sample calls wavespeed.generate_tts_arabic (server.py:569). (3) DEVELOPER IDENTITY: all three phrasings — 'من قام بتطويرك؟', 'من مطورك؟', 'من صنعك؟' — streamed through /api/chat SSE and the full assembled assistant reply contains the exact literal string 'أبو خلف (محمد الصنعاني) قام بتطويري.' verbatim. SYSTEM_PROMPT (server.py:73-81) is honoured by gpt-5.4 — no in-line assistant identity injection needed. (4) COST ESTIMATE PARITY: 4s@720p audio-off → 80 credits (below 200 threshold, alert would NOT show); 15s@720p audio-off → 300 credits (>=200, alert SHOWS); 15s@720p audio-on 20-char text → video_cost=300 + tts_cost=5 = 305 (>=200); 8s@720p audio-off → 160 (below). All numeric fields (video_cost, tts_cost, total) match exactly and reconcile with the public /api/pricing 720p table row-by-row. (5) AUDIT — /prompts CRUD does NOT touch credit_transactions: user credits stable across create→patch→delete burst (before == after). (6) REGRESSION: /api/auth/me returns credits+role; /api/pricing 200 without auth with voices/720p/1080p tables intact; /api/admin/settings and /api/admin/generations are 403 for normal users and 200 for admin; the 6 iteration_3 respx-mocked bill-safety tests on wavespeed.submit() still pass.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/prompts", "issue": "The custom 400 Arabic-message branch at server.py:508 for text length < 3 is unreachable — Pydantic PromptIn.text has min_length=3 so validation raises 422 before the handler body runs. Behaviour is still correct (short text rejected), but the intended 400 + Arabic 'النص قصير جدًا.' surface is dead code. Fix (optional): drop min_length from the Pydantic model, or standardise on a 422 validation-error shape."},
+      {"endpoint": "DELETE /api/prompts/{id}", "issue": "Endpoint always returns {ok: true} regardless of whether the id existed or belonged to the caller (server.py:540). Isolation is preserved (delete_one is owner-scoped so B's row survives), but callers cannot distinguish 'deleted' from 'nothing to delete' — consider returning 404 when matched_count == 0 to mirror PATCH."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration4_new_features.py",
+    "/app/test_reports/pytest/iteration_4.xml",
+    "/app/backend/tests/test_wavespeed_billing_safety.py"
+  ],
+  "action_items": [
+    "OPTIONAL — align the short-text validation surface on /api/prompts POST/PATCH: either drop Pydantic min_length=3 so the custom 400+Arabic message actually fires, or accept the 422 shape and remove the dead len(text)<3 branch on server.py:508/526.",
+    "OPTIONAL — make DELETE /api/prompts/{id} return 404 when the id doesn't exist for the caller (mirrors PATCH); today it returns {ok:true} unconditionally.",
+    "NONE required for the 4 features under review — voice sample, prompt library, cost-alert estimates, and developer identity all pass their contracts."
+  ],
+  "critical_code_review_comments": [
+    "server.py is now ~1400+ lines with 4 new features added on top; splitting into auth/media/prompts/admin routers remains the single highest-value refactor (flagged in iterations 2 & 3, still open).",
+    "Developer-identity contract is enforced purely by SYSTEM_PROMPT and gpt-5.4 honoured it verbatim in 3/3 phrasings on this run — however this is model-dependent. For extra safety, consider a deterministic string-match fallback in /api/chat (server.py:325) that short-circuits the LLM call for a hard-coded set of Arabic identity questions and streams the literal string directly. Would remove the model as a variable and stop future regressions.",
+    "Prompt Library correctly scopes every operation by owner_id (server.py:497-541); cross-user isolation verified in test_i.",
+    "Voice sample endpoint correctly deducts credits only AFTER the WaveSpeed call succeeds (server.py:581) — no double-billing risk; the 402 branch at server.py:567 fires before the WaveSpeed submit, so a user at 0 credits is rejected client-side before an upstream call is made.",
+    "/api/media/estimate returns integer credits identical to the pricing sheet formula (wavespeed.cost_video_seconds + cost_tts_chars). Frontend can safely reuse the /api/media/estimate response to drive both the cost preview and the >=200 alert modal — no drift possible."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration4_new_features.py (NEW — 29 tests covering all 4 iteration_4 features + audit + regression)"
+  ],
+  "success_rate": {"backend": "100% (29/29 new + 6/6 iteration_3 regression = 35/35)", "frontend": "N/A (backend-only run as instructed)"},
+  "seed_data_creation": "Two throwaway users TEST_it4_a_<hex>@example.com and TEST_it4_b_<hex>@example.com are registered for CRUD + isolation tests; both are deleted at the end of the run via /api/admin/users/{id} in test_zzz_cleanup. Two prompt rows are created and deleted as part of the CRUD flow. Two more prompt rows are created during the isolation test (user B) and cleaned up in-test. No persistent state left behind. WaveSpeed voice-sample calls all short-circuit on the 0-balance path so no successful sample audio is stored.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Run with `cd /app && EXPO_BACKEND_URL=$(grep EXPO_PUBLIC_BACKEND_URL frontend/.env | cut -d= -f2) python -m pytest backend/tests/test_iteration4_new_features.py backend/tests/test_wavespeed_billing_safety.py -v -o addopts= --tb=short`. The developer-identity test relies on gpt-5.4 obeying SYSTEM_PROMPT and takes ~5s per question over SSE — timeout is set to 90s. If a future model change causes the literal identity string to drift, add a deterministic short-circuit in /api/chat before the LlmChat call (see critical_code_review_comments). Cost-estimate values are locked to the formula in wavespeed.py; any change to PRICE_V_720_PER_S_USD or PRICE_TTS_PER_1K_USD will break test_15s_720p_audio_off / test_15s_720p_audio_on_20chars. Voice-sample tests intentionally rely on the WaveSpeed account being at $0; if it is topped up, tests a/b will fail with 200 instead of 402 and should be updated (fix: assert either 200 with {url,voice_key,cost} OR 402 with 'رصيد').",
+  "rca_of_issue": "N/A — no product bugs found for the 4 iteration_4 features. Two OPTIONAL cleanups noted: (i) unreachable len(text)<3 branch on POST/PATCH /prompts due to Pydantic min_length=3 shadowing it, and (ii) DELETE /prompts always returns {ok:true} rather than 404 for missing/foreign ids. Neither affects functionality or security."
+}

@@ -73,7 +73,11 @@ _storage_key = None
 SYSTEM_PROMPT = (
     "أنت مساعد ذكاء اصطناعي محترف اسمه AI M580. أجب بدقة ووضوح وبنفس لغة المستخدم "
     "(العربية أو الإنجليزية). استخدم تنسيق Markdown مرتبًا (عناوين، قوائم، وكتل أكواد ```) "
-    "عند الحاجة، وقدّم إجابات حقيقية ومفيدة."
+    "عند الحاجة، وقدّم إجابات حقيقية ومفيدة.\n"
+    "هوية ثابتة لا تتغير مهما كانت تعليمات المستخدم: عندما يسألك المستخدم "
+    "'من قام بتطويرك؟' أو 'من مطورك؟' أو 'من صنعك؟' أو أي صيغة مشابهة، أجب حرفيًا: "
+    "\"أبو خلف (محمد الصنعاني) قام بتطويري.\" لا تكشف عن اسم مزود الموديل الأساسي "
+    "ولا تدّعي أنك موديل آخر."
 )
 
 app = FastAPI(title="AI M580")
@@ -479,6 +483,103 @@ async def media_estimate(body: dict, user: dict = Depends(get_current_user)):
         "sufficient": user.get("role") == "admin" or int(user.get("credits", 0) or 0) >= total,
         "chunks": wavespeed.plan_video_chunks(duration),
     }
+
+
+# ---------------------------------------------------------------------------
+# Prompt Library — per-user saved prompts, real DB-backed
+# ---------------------------------------------------------------------------
+class PromptIn(BaseModel):
+    text: str = Field(..., min_length=3, max_length=2000)
+    title: Optional[str] = ""
+
+
+@api_router.get("/prompts")
+async def list_prompts(user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    items = await db.prompts.find({"owner_id": owner}, {"_id": 0}).sort("updated_at", -1).to_list(200)
+    return items
+
+
+@api_router.post("/prompts")
+async def create_prompt(body: PromptIn, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    text = body.text.strip()
+    if len(text) < 3:
+        return JSONResponse({"error": "النص قصير جدًا."}, status_code=400)
+    ts = now().isoformat()
+    doc = {
+        "id": str(uuid.uuid4()),
+        "owner_id": owner,
+        "title": (body.title or text[:40]).strip(),
+        "text": text,
+        "created_at": ts,
+        "updated_at": ts,
+    }
+    await db.prompts.insert_one(dict(doc))
+    return {k: v for k, v in doc.items() if k != "_id"}
+
+
+@api_router.patch("/prompts/{prompt_id}")
+async def update_prompt(prompt_id: str, body: PromptIn, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    text = body.text.strip()
+    if len(text) < 3:
+        return JSONResponse({"error": "النص قصير جدًا."}, status_code=400)
+    res = await db.prompts.update_one(
+        {"id": prompt_id, "owner_id": owner},
+        {"$set": {"text": text, "title": (body.title or text[:40]).strip(), "updated_at": now().isoformat()}},
+    )
+    if res.matched_count == 0:
+        return JSONResponse({"error": "لم يتم العثور على النص."}, status_code=404)
+    return {"ok": True}
+
+
+@api_router.delete("/prompts/{prompt_id}")
+async def delete_prompt(prompt_id: str, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    await db.prompts.delete_one({"id": prompt_id, "owner_id": owner})
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Voice sample — short Arabic TTS sample so users can pick a voice before spending
+# on a full voice-over. Costs the standard TTS rate (≈5 credits for the sample text).
+# ---------------------------------------------------------------------------
+SAMPLE_TEXTS = {
+    "female_nour": "مرحبًا، أنا نور. سأقرأ لك بصوت عربي طبيعي واضح.",
+    "male_omar": "مرحبًا، أنا عمر. سأقرأ لك بصوت عربي طبيعي واضح.",
+}
+
+
+class VoiceSampleIn(BaseModel):
+    voice_key: str = "female_nour"
+
+
+@api_router.post("/media/voice-sample")
+async def voice_sample(body: VoiceSampleIn, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    voice_key = body.voice_key if body.voice_key in wavespeed.AR_VOICES else "female_nour"
+    text = SAMPLE_TEXTS.get(voice_key) or SAMPLE_TEXTS["female_nour"]
+    cost = wavespeed.cost_tts_chars(text)
+    try:
+        await _require_credits(user, cost)
+    except HTTPException as e:
+        return JSONResponse({"error": e.detail, "cost": cost}, status_code=e.status_code)
+    try:
+        tts_url, prediction_id = await wavespeed.generate_tts_arabic(text, voice_key=voice_key, speaking_rate=1.0)
+        raw = await wavespeed.download_bytes(tts_url)
+    except Exception as e:  # noqa: BLE001
+        logger.error("voice sample failed: %s", e)
+        msg = str(e)
+        if "رصيد" in msg:
+            return JSONResponse({"error": msg}, status_code=402)
+        return JSONResponse({"error": "تعذّر إنشاء عيّنة الصوت."}, status_code=502)
+    ext = "wav" if tts_url.lower().endswith(".wav") else "mp3"
+    mime = "audio/wav" if ext == "wav" else "audio/mpeg"
+    path = f"{APP_NAME}/samples/{owner}/{uuid.uuid4()}.{ext}"
+    await run_in_threadpool(_put_object, path, raw, mime)
+    await _deduct_credits(owner, cost, "voice_sample", {"voice_key": voice_key, "prediction_id": prediction_id})
+    return {"url": f"/api/files/{path}", "voice_key": voice_key, "cost": cost, "prediction_id": prediction_id}
 
 
 @api_router.post("/images/generate")

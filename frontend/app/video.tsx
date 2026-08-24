@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { View, Text, TextInput, Pressable, StyleSheet, ActivityIndicator, Linking, Switch } from "react-native";
+import { View, Text, TextInput, Pressable, StyleSheet, ActivityIndicator, Linking, Switch, Modal, ScrollView } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { LinearGradient } from "expo-linear-gradient";
@@ -9,6 +9,7 @@ import * as ImagePicker from "expo-image-picker";
 import * as Sharing from "expo-sharing";
 import * as FileSystem from "expo-file-system/legacy";
 import { useVideoPlayer, VideoView } from "expo-video";
+import { useAudioPlayer } from "expo-audio";
 
 import { Screen, Header, BrandButton, brandTextStyle } from "@/src/components/ui";
 import { COLORS, BRAND_GRADIENT, FONTS, RADIUS, glowShadow, panelShadow } from "@/src/theme/colors";
@@ -16,6 +17,7 @@ import { useAuth } from "@/src/context/AuthContext";
 import { api, mediaUrl } from "@/src/api/client";
 
 type Phase = "idle" | "preparing" | "planning" | "generating_video" | "downloading_video" | "merging_video" | "generating_voiceover" | "merging_audio" | "ready" | "error";
+type SavedPrompt = { id: string; title: string; text: string };
 
 const RATIOS = [
   { id: "9:16", label: "٩:١٦ عمودي", ar: 9 / 16 },
@@ -23,6 +25,7 @@ const RATIOS = [
   { id: "1:1", label: "١:١ مربع", ar: 1 },
 ] as const;
 const DURATIONS = [4, 6, 8, 10, 15, 20, 30, 60];
+const COST_ALERT_THRESHOLD = 200; // credits
 
 const STEP_LABEL: Record<string, string> = {
   preparing: "جاري تحليل الطلب…",
@@ -37,7 +40,7 @@ const STEP_LABEL: Record<string, string> = {
 
 export default function VideoPage() {
   const insets = useSafeAreaInsets();
-  const { token, refreshUser } = useAuth();
+  const { token, user, refreshUser } = useAuth();
   const [prompt, setPrompt] = useState("");
   const [ratio, setRatio] = useState<string>("9:16");
   const [duration, setDuration] = useState(8);
@@ -49,7 +52,20 @@ export default function VideoPage() {
   const [error, setError] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
-  const [estimate, setEstimate] = useState<{ total: number; chunks: number[] } | null>(null);
+  const [estimate, setEstimate] = useState<{ total: number; chunks: number[]; sufficient: boolean } | null>(null);
+
+  // Prompt library
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [savedPrompts, setSavedPrompts] = useState<SavedPrompt[]>([]);
+
+  // Voice sample
+  const [sampleUrl, setSampleUrl] = useState<string | null>(null);
+  const [samplingVoice, setSamplingVoice] = useState<string | null>(null); // "female_nour" | "male_omar" while loading
+  const sampleAudio = useAudioPlayer(sampleUrl);
+
+  // Cost alert
+  const [pendingConfirm, setPendingConfirm] = useState<null | { total: number; video: number; tts: number; chunks: number[] }>(null);
+
   const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelledRef = useRef(false);
 
@@ -70,11 +86,18 @@ export default function VideoPage() {
             voice_over: { enabled: audioEnabled, text: audioEnabled ? (prompt || " ") : "" },
           }),
         });
-        if (!cancelled) setEstimate({ total: est.total, chunks: est.chunks });
+        if (!cancelled) setEstimate({ total: est.total, chunks: est.chunks, sufficient: est.sufficient });
       } catch { /* ignore */ }
     }, 300);
     return () => { cancelled = true; clearTimeout(t); };
   }, [duration, audioEnabled, prompt]);
+
+  // Load saved prompts once
+  useEffect(() => {
+    (async () => {
+      try { setSavedPrompts(await api<SavedPrompt[]>("/api/prompts")); } catch { /* ignore */ }
+    })();
+  }, []);
 
   const pickImage = useCallback(async () => {
     const current = await ImagePicker.getMediaLibraryPermissionsAsync();
@@ -129,9 +152,8 @@ export default function VideoPage() {
     }, 3500);
   }, [token, refreshUser]);
 
-  const generate = useCallback(async () => {
-    if (prompt.trim().length < 3) return;
-    if (["preparing", "planning", "generating_video", "downloading_video", "merging_video", "generating_voiceover", "merging_audio"].includes(phase)) return;
+  const runGeneration = useCallback(async () => {
+    setPendingConfirm(null);
     setError(null);
     setVideoUrl(null);
     setPhase("preparing");
@@ -142,12 +164,10 @@ export default function VideoPage() {
         body: JSON.stringify({
           prompt,
           duration_seconds: duration,
-          resolution: "720p", // backend/admin controlled, hidden from user
+          resolution: "720p",
           aspect_ratio: ratio,
           mode: image ? "image_to_video" : "text_to_video",
           reference_image_id: image?.id ?? null,
-          // Arabic voice-over uses the prompt text itself. Admin controls voice/dialect
-          // from the dashboard; the user only toggles audio on/off.
           voice_over: { enabled: audioEnabled, text: audioEnabled ? prompt : "" },
         }),
       });
@@ -157,7 +177,33 @@ export default function VideoPage() {
       setError((e as Error).message);
       setPhase("error");
     }
-  }, [prompt, ratio, duration, image, audioEnabled, phase, poll]);
+  }, [prompt, ratio, duration, image, audioEnabled, poll]);
+
+  const requestGenerate = useCallback(async () => {
+    if (prompt.trim().length < 3) return;
+    const busyPhases = ["preparing", "planning", "generating_video", "downloading_video", "merging_video", "generating_voiceover", "merging_audio"];
+    if (busyPhases.includes(phase)) return;
+
+    // Cost alert path — always fetch a fresh estimate before spending
+    try {
+      const est = await api<any>("/api/media/estimate", {
+        method: "POST",
+        body: JSON.stringify({
+          duration_seconds: duration,
+          resolution: "720p",
+          voice_over: { enabled: audioEnabled, text: audioEnabled ? prompt : "" },
+        }),
+      });
+      if (est.total >= COST_ALERT_THRESHOLD) {
+        setPendingConfirm({ total: est.total, video: est.video_cost, tts: est.tts_cost, chunks: est.chunks });
+        return;
+      }
+      await runGeneration();
+    } catch (e) {
+      setError((e as Error).message);
+      setPhase("error");
+    }
+  }, [prompt, duration, audioEnabled, phase, runGeneration]);
 
   const download = useCallback(async () => {
     if (!videoUrl) return;
@@ -172,6 +218,38 @@ export default function VideoPage() {
       setDownloading(false);
     }
   }, [videoUrl]);
+
+  // ---- Voice sample ----
+  const playSample = useCallback(async (voiceKey: "female_nour" | "male_omar") => {
+    try {
+      setSamplingVoice(voiceKey);
+      const res = await api<any>("/api/media/voice-sample", { method: "POST", body: JSON.stringify({ voice_key: voiceKey }) });
+      const url = mediaUrl(res.url, token);
+      setSampleUrl(url);
+      try { await refreshUser?.(); } catch { /* ignore */ }
+      setTimeout(() => { try { sampleAudio.seekTo(0); sampleAudio.play(); } catch { /* ignore */ } }, 200);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSamplingVoice(null);
+    }
+  }, [token, refreshUser, sampleAudio]);
+
+  // ---- Prompt library ----
+  const saveCurrent = async () => {
+    if (prompt.trim().length < 3) return;
+    try {
+      const res = await api<SavedPrompt>("/api/prompts", { method: "POST", body: JSON.stringify({ text: prompt, title: prompt.slice(0, 40) }) });
+      setSavedPrompts((s) => [res, ...s]);
+    } catch (e) { setError((e as Error).message); }
+  };
+  const applyPrompt = (p: SavedPrompt) => { setPrompt(p.text); setLibraryOpen(false); };
+  const deletePrompt = async (id: string) => {
+    try {
+      await api(`/api/prompts/${id}`, { method: "DELETE" });
+      setSavedPrompts((s) => s.filter((x) => x.id !== id));
+    } catch (e) { setError((e as Error).message); }
+  };
 
   const working = ["preparing", "planning", "generating_video", "downloading_video", "merging_video", "generating_voiceover", "merging_audio"].includes(phase);
   const currentAr = RATIOS.find((r) => r.id === ratio)?.ar ?? 9 / 16;
@@ -195,7 +273,19 @@ export default function VideoPage() {
         </View>
 
         <View style={[styles.panel, panelShadow]}>
-          <Text style={styles.label}>الوصف</Text>
+          <View style={styles.labelRow}>
+            <Text style={styles.label}>الوصف</Text>
+            <View style={styles.labelActions}>
+              <Pressable testID="video-open-library" onPress={() => setLibraryOpen(true)} style={styles.labelBtn} hitSlop={4}>
+                <Feather name="bookmark" size={13} color={COLORS.mutedForeground} />
+                <Text style={styles.labelBtnText}>المكتبة</Text>
+              </Pressable>
+              <Pressable testID="video-save-prompt" onPress={saveCurrent} disabled={prompt.trim().length < 3} style={styles.labelBtn} hitSlop={4}>
+                <Feather name="plus" size={13} color={COLORS.mutedForeground} />
+                <Text style={styles.labelBtnText}>حفظ</Text>
+              </Pressable>
+            </View>
+          </View>
           <TextInput testID="video-prompt-input" value={prompt} onChangeText={setPrompt} placeholder="اكتب وصف الفيديو أو السيناريو…" placeholderTextColor={COLORS.mutedForeground} multiline textAlign="right" style={styles.textArea} />
 
           <Text style={[styles.label, { marginTop: 20 }]}>صورة مرجعية — Image to Video (اختياري)</Text>
@@ -231,24 +321,37 @@ export default function VideoPage() {
             ))}
           </View>
 
-          {/* Audio ON/OFF only — Arabic is always the default; no language/dialect UI */}
           <View style={styles.voiceHead}>
-            <View>
+            <View style={{ flex: 1 }}>
               <Text style={styles.label}>الصوت العربي 🔊</Text>
               <Text style={styles.voiceHint}>سيُقرأ نص الوصف بصوت عربي طبيعي ويُدمج مع الفيديو تلقائيًا.</Text>
             </View>
             <Switch testID="video-audio-toggle" value={audioEnabled} onValueChange={setAudioEnabled} trackColor={{ false: COLORS.muted, true: COLORS.primary }} thumbColor={COLORS.foreground} />
           </View>
 
+          {audioEnabled && (
+            <View style={styles.samplesRow}>
+              <Pressable testID="video-sample-female" onPress={() => playSample("female_nour")} style={styles.sampleBtn} disabled={!!samplingVoice}>
+                {samplingVoice === "female_nour" ? <ActivityIndicator size="small" color={COLORS.foreground} /> : <Feather name="volume-2" size={14} color={COLORS.foreground} />}
+                <Text style={styles.sampleText}>عيّنة نور</Text>
+              </Pressable>
+              <Pressable testID="video-sample-male" onPress={() => playSample("male_omar")} style={styles.sampleBtn} disabled={!!samplingVoice}>
+                {samplingVoice === "male_omar" ? <ActivityIndicator size="small" color={COLORS.foreground} /> : <Feather name="volume-2" size={14} color={COLORS.foreground} />}
+                <Text style={styles.sampleText}>عيّنة عمر</Text>
+              </Pressable>
+            </View>
+          )}
+
           {estimate && (
             <View style={styles.estimateBox} testID="video-estimate">
               <Text style={styles.estimateText}>
                 التكلفة التقديرية: {estimate.total} نقطة{estimate.chunks.length > 1 ? ` — ${estimate.chunks.length} مقاطع` : ""}
+                {typeof user?.credits === "number" ? ` · رصيدك: ${user.credits}` : ""}
               </Text>
             </View>
           )}
 
-          <BrandButton testID="video-generate-button" onPress={generate} disabled={!canSubmit} style={{ marginTop: 20 }}>
+          <BrandButton testID="video-generate-button" onPress={requestGenerate} disabled={!canSubmit} style={{ marginTop: 20 }}>
             {working ? <ActivityIndicator color={COLORS.primaryForeground} size="small" /> : <Feather name="play" size={18} color={COLORS.primaryForeground} style={{ transform: [{ scaleX: -1 }] }} />}
             <Text style={[brandTextStyle(), { fontFamily: FONTS.extra, fontSize: 16 }]}>إنشاء الفيديو</Text>
           </BrandButton>
@@ -282,6 +385,51 @@ export default function VideoPage() {
           </View>
         )}
       </KeyboardAwareScrollView>
+
+      {/* Prompt library modal */}
+      <Modal visible={libraryOpen} transparent animationType="slide" onRequestClose={() => setLibraryOpen(false)}>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalCard, panelShadow, { paddingBottom: insets.bottom + 16 }]} testID="prompt-library-modal">
+            <View style={styles.modalHead}>
+              <Text style={styles.modalTitle}>مكتبة النصوص المحفوظة</Text>
+              <Pressable testID="prompt-library-close" onPress={() => setLibraryOpen(false)} hitSlop={8}><Feather name="x" size={18} color={COLORS.foreground} /></Pressable>
+            </View>
+            <ScrollView contentContainerStyle={{ paddingVertical: 8 }}>
+              {savedPrompts.length === 0 ? (
+                <Text style={styles.modalEmpty}>لا توجد نصوص محفوظة. احفظ نص الوصف الحالي أولاً.</Text>
+              ) : savedPrompts.map((p) => (
+                <View key={p.id} style={styles.promptRow}>
+                  <Pressable testID={`prompt-apply-${p.id}`} onPress={() => applyPrompt(p)} style={{ flex: 1 }}>
+                    <Text style={styles.promptTitle} numberOfLines={1}>{p.title}</Text>
+                    <Text style={styles.promptText} numberOfLines={2}>{p.text}</Text>
+                  </Pressable>
+                  <Pressable testID={`prompt-delete-${p.id}`} onPress={() => deletePrompt(p.id)} hitSlop={6} style={styles.promptDelete}>
+                    <Feather name="trash-2" size={14} color="#FCA5A5" />
+                  </Pressable>
+                </View>
+              ))}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Cost alert modal */}
+      <Modal visible={!!pendingConfirm} transparent animationType="fade" onRequestClose={() => setPendingConfirm(null)}>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.confirmCard, panelShadow]} testID="cost-alert-modal">
+            <LinearGradient colors={BRAND_GRADIENT} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={[styles.confirmBadge, glowShadow]}>
+              <Feather name="alert-triangle" size={20} color={COLORS.primaryForeground} />
+            </LinearGradient>
+            <Text style={styles.confirmTitle}>تنبيه تكلفة</Text>
+            <Text style={styles.confirmText}>هذه العملية ستكلّف {pendingConfirm?.total} نقطة{pendingConfirm && pendingConfirm.tts > 0 ? ` (فيديو ${pendingConfirm.video} + صوت ${pendingConfirm.tts})` : ""}. هل تريد المتابعة؟</Text>
+            {typeof user?.credits === "number" && <Text style={styles.confirmSub}>رصيدك الحالي: {user.credits} نقطة</Text>}
+            <View style={styles.confirmActions}>
+              <Pressable testID="cost-alert-cancel" onPress={() => setPendingConfirm(null)} style={styles.confirmCancel}><Text style={styles.confirmCancelText}>إلغاء</Text></Pressable>
+              <Pressable testID="cost-alert-confirm" onPress={runGeneration} style={styles.confirmOk}><Text style={styles.confirmOkText}>متابعة</Text></Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </Screen>
   );
 }
@@ -322,6 +470,10 @@ const styles = StyleSheet.create({
   titleBadge: { width: 44, height: 44, borderRadius: RADIUS.lg, alignItems: "center", justifyContent: "center" },
   panel: { marginTop: 20, borderRadius: RADIUS.xxxl, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.card, padding: 20 },
   label: { fontFamily: FONTS.bold, fontSize: 12, color: COLORS.mutedForeground, textAlign: "right" },
+  labelRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  labelActions: { flexDirection: "row", gap: 6 },
+  labelBtn: { flexDirection: "row", alignItems: "center", gap: 4, borderRadius: RADIUS.sm, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.secondary, paddingHorizontal: 8, paddingVertical: 5 },
+  labelBtnText: { fontFamily: FONTS.medium, fontSize: 11, color: COLORS.mutedForeground },
   textArea: { marginTop: 8, minHeight: 100, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.input, padding: 16, fontFamily: FONTS.body, fontSize: 14, color: COLORS.foreground, textAlignVertical: "top" },
   imageRow: { marginTop: 8, flexDirection: "row", alignItems: "center", gap: 8, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.input, padding: 12 },
   imagePreview: { width: 56, height: 56, borderRadius: RADIUS.md },
@@ -339,6 +491,9 @@ const styles = StyleSheet.create({
   optionTextActive: { color: COLORS.primary },
   voiceHead: { marginTop: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 },
   voiceHint: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.mutedForeground, textAlign: "right", marginTop: 4, maxWidth: 240 },
+  samplesRow: { marginTop: 12, flexDirection: "row", gap: 8 },
+  sampleBtn: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderRadius: RADIUS.md, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.secondary, paddingVertical: 10 },
+  sampleText: { fontFamily: FONTS.bold, fontSize: 12, color: COLORS.foreground },
   estimateBox: { marginTop: 16, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: "rgba(52,203,206,0.3)", backgroundColor: "rgba(52,203,206,0.08)", padding: 12 },
   estimateText: { fontFamily: FONTS.medium, fontSize: 12, color: COLORS.accent, textAlign: "right" },
   errorBox: { marginTop: 16, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: "rgba(225,75,59,0.4)", backgroundColor: COLORS.destructiveBg, padding: 16 },
@@ -357,4 +512,23 @@ const styles = StyleSheet.create({
   resultActions: { marginTop: 16, flexDirection: "row", gap: 8 },
   resultBtn: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderRadius: RADIUS.md, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.secondary, paddingVertical: 12 },
   resultBtnText: { fontFamily: FONTS.bold, fontSize: 12, color: COLORS.foreground },
+  modalOverlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.65)", justifyContent: "flex-end" },
+  modalCard: { backgroundColor: COLORS.card, borderTopLeftRadius: 28, borderTopRightRadius: 28, borderWidth: 1, borderColor: COLORS.border, padding: 20, maxHeight: "80%" },
+  modalHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 12 },
+  modalTitle: { fontFamily: FONTS.extra, fontSize: 16, color: COLORS.foreground },
+  modalEmpty: { fontFamily: FONTS.body, fontSize: 13, color: COLORS.mutedForeground, textAlign: "center", paddingVertical: 24 },
+  promptRow: { flexDirection: "row", alignItems: "center", gap: 10, borderRadius: RADIUS.md, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.input, padding: 12, marginTop: 8 },
+  promptTitle: { fontFamily: FONTS.bold, fontSize: 13, color: COLORS.foreground, textAlign: "right" },
+  promptText: { marginTop: 2, fontFamily: FONTS.body, fontSize: 12, color: COLORS.mutedForeground, textAlign: "right" },
+  promptDelete: { width: 32, height: 32, borderRadius: RADIUS.sm, alignItems: "center", justifyContent: "center", backgroundColor: COLORS.muted },
+  confirmCard: { alignSelf: "center", marginHorizontal: 24, marginBottom: 40, marginTop: "auto", backgroundColor: COLORS.card, borderRadius: RADIUS.xxxl, borderWidth: 1, borderColor: COLORS.border, padding: 24, width: "88%", alignItems: "center" },
+  confirmBadge: { width: 48, height: 48, borderRadius: RADIUS.lg, alignItems: "center", justifyContent: "center" },
+  confirmTitle: { marginTop: 16, fontFamily: FONTS.extra, fontSize: 18, color: COLORS.foreground },
+  confirmText: { marginTop: 8, fontFamily: FONTS.body, fontSize: 13, color: COLORS.foreground, textAlign: "center", lineHeight: 22 },
+  confirmSub: { marginTop: 6, fontFamily: FONTS.medium, fontSize: 12, color: COLORS.mutedForeground },
+  confirmActions: { marginTop: 20, flexDirection: "row", gap: 10, width: "100%" },
+  confirmCancel: { flex: 1, borderRadius: RADIUS.md, borderWidth: 1, borderColor: COLORS.border, paddingVertical: 12, alignItems: "center" },
+  confirmCancelText: { fontFamily: FONTS.bold, fontSize: 13, color: COLORS.foreground },
+  confirmOk: { flex: 1, borderRadius: RADIUS.md, backgroundColor: COLORS.primary, paddingVertical: 12, alignItems: "center" },
+  confirmOkText: { fontFamily: FONTS.extra, fontSize: 13, color: COLORS.primaryForeground },
 });
