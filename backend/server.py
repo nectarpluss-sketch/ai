@@ -1,75 +1,1172 @@
-from fastapi import FastAPI, APIRouter
+"""
+AI M580 backend — full AI app.
+
+Features
+  - JWT email/password auth (register / login / logout / me), per-user data isolation.
+  - Streaming AI chat (gpt-5.4) with persistent conversations (list / open / rename / delete / search).
+  - AI image generation (Gemini Nano Banana) stored in Emergent Object Storage.
+  - Video creation contract with persistent storage + stable serving.
+  - "My creations" library backed by MongoDB + Object Storage.
+  - Role-based Admin panel (users, credits, content, logs).
+  - WaveSpeedAI generation pipeline (Text-to-Image / Text-to-Video / Image-to-Video)
+    with automatic chunking + FFmpeg merging + Arabic TTS voice-over.
+
+Security: all secrets (EMERGENT_LLM_KEY, WAVESPEED_API_KEY, JWT_SECRET,
+ADMIN_EMAIL, ADMIN_PASSWORD) live only in backend .env.
+"""
+
+import os
+import re
+import json
+import uuid
+import base64
+import asyncio
+import logging
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional, Literal
+
+import jwt
+import bcrypt
+import httpx
+import requests
+from bson import ObjectId
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, Header, status
+from fastapi.responses import StreamingResponse, JSONResponse, Response
+from fastapi.concurrency import run_in_threadpool
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
-from pathlib import Path
-from pydantic import BaseModel, Field
-from typing import List
-import uuid
-from datetime import datetime
-
+from pydantic import BaseModel, EmailStr, Field
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone, ImageContent
+
+import wavespeed
+import media_pipeline
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("aim580")
+
+# ---------------------------------------------------------------------------
+# Config / secrets
+# ---------------------------------------------------------------------------
+mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.environ["DB_NAME"]]
 
-# Create the main app without a prefix
-app = FastAPI()
+EMERGENT_LLM_KEY = os.environ.get("EMERGENT_LLM_KEY", "")
+CHAT_MODEL_PROVIDER, CHAT_MODEL = "openai", "gpt-5.4"
+IMAGE_MODEL = "gemini-3.1-flash-image-preview"  # Nano Banana
 
-# Create a router with the /api prefix
+JWT_SECRET = os.environ.get("JWT_SECRET", "")
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRE_DAYS = int(os.environ.get("JWT_EXPIRE_DAYS", "30"))
+
+STORAGE_BASE = (os.environ.get("INTEGRATION_PROXY_URL") or "").strip() or "https://integrations.emergentagent.com"
+STORAGE_URL = STORAGE_BASE.rstrip("/") + "/objstore/api/v1/storage"
+APP_NAME = "ai-m580"
+_storage_key = None
+
+SYSTEM_PROMPT = (
+    "أنت مساعد ذكاء اصطناعي محترف اسمه AI M580. أجب بدقة ووضوح وبنفس لغة المستخدم "
+    "(العربية أو الإنجليزية). استخدم تنسيق Markdown مرتبًا (عناوين، قوائم، وكتل أكواد ```) "
+    "عند الحاجة، وقدّم إجابات حقيقية ومفيدة."
+)
+
+app = FastAPI(title="AI M580")
 api_router = APIRouter(prefix="/api")
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+def now() -> datetime:
+    return datetime.now(timezone.utc)
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
+# ---------------------------------------------------------------------------
+# Object storage helpers (sync requests -> run in threadpool from async routes)
+# ---------------------------------------------------------------------------
+def _init_storage() -> str:
+    global _storage_key
+    if _storage_key:
+        return _storage_key
+    resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_LLM_KEY}, timeout=30)
+    resp.raise_for_status()
+    _storage_key = resp.json()["storage_key"]
+    return _storage_key
+
+
+def _put_object(path: str, data: bytes, content_type: str) -> dict:
+    key = _init_storage()
+    resp = requests.put(
+        f"{STORAGE_URL}/objects/{path}",
+        headers={"X-Storage-Key": key, "Content-Type": content_type},
+        data=data, timeout=120,
+    )
+    if resp.status_code == 503:
+        # stale key -> reset and retry once
+        globals()["_storage_key"] = None
+        key = _init_storage()
+        resp = requests.put(
+            f"{STORAGE_URL}/objects/{path}",
+            headers={"X-Storage-Key": key, "Content-Type": content_type},
+            data=data, timeout=120,
+        )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _get_object(path: str):
+    key = _init_storage()
+    resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
+    resp.raise_for_status()
+    return resp.content, resp.headers.get("Content-Type", "application/octet-stream")
+
+
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
+def _hash_password(password: str) -> str:
+    raw = password.encode("utf-8")[:72]
+    return bcrypt.hashpw(raw, bcrypt.gensalt(rounds=12)).decode("utf-8")
+
+
+def _verify_password(password: str, password_hash: str) -> bool:
+    try:
+        return bcrypt.checkpw(password.encode("utf-8")[:72], password_hash.encode("utf-8"))
+    except (ValueError, TypeError):
+        return False
+
+
+def _create_token(user_id: str):
+    issued = now()
+    expires = issued + timedelta(days=JWT_EXPIRE_DAYS)
+    jti = str(uuid.uuid4())
+    payload = {"sub": user_id, "jti": jti, "iat": issued, "exp": expires, "type": "session"}
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM), expires
+
+
+async def _user_from_token(token: str) -> Optional[dict]:
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        if payload.get("type") != "session":
+            return None
+        user_id, jti = payload.get("sub"), payload.get("jti")
+        if not user_id or not jti:
+            return None
+        if await db.revoked_tokens.find_one({"jti": jti}):
+            return None
+        user = await db.users.find_one({"_id": ObjectId(user_id)})
+        return user
+    except (jwt.PyJWTError, TypeError, ValueError):
+        return None
+
+
+async def get_current_user(authorization: Optional[str] = Header(None)) -> dict:
+    unauthorized = HTTPException(status_code=401, detail="غير مصرّح. سجّل الدخول من جديد.", headers={"WWW-Authenticate": "Bearer"})
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise unauthorized
+    user = await _user_from_token(authorization.split(" ", 1)[1].strip())
+    if not user:
+        raise unauthorized
+    if not user.get("is_active", True):
+        raise HTTPException(status_code=403, detail="الحساب معطّل.")
+    return user
+
+
+async def get_admin_user(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="مخصص للمشرفين فقط.")
+    return user
+
+
+async def _audit(user_id: Optional[str], action: str, meta: Optional[dict] = None):
+    try:
+        await db.audit_logs.insert_one({
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "action": action,
+            "meta": meta or {},
+            "created_at": now().isoformat(),
+        })
+    except Exception as e:  # noqa: BLE001
+        logger.warning("audit log failed: %s", e)
+
+
+def uid(user: dict) -> str:
+    return str(user["_id"])
+
+
+class RegisterIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+    name: Optional[str] = None
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+@api_router.post("/auth/register")
+async def register(body: RegisterIn):
+    email = body.email.strip().lower()
+    existing = await db.users.find_one({"email": email})
+    if existing:
+        return JSONResponse({"error": "هذا البريد مسجّل بالفعل."}, status_code=409)
+    doc = {
+        "email": email,
+        "name": (body.name or email.split("@")[0]),
+        "password_hash": _hash_password(body.password),
+        "plan": "free",
+        "role": "user",
+        "credits": 100,  # welcome bonus
+        "is_active": True,
+        "created_at": now().isoformat(),
+    }
+    result = await db.users.insert_one(doc)
+    token, expires = _create_token(str(result.inserted_id))
+    return {"access_token": token, "expires_at": expires.isoformat(), "user": {"id": str(result.inserted_id), "email": email, "name": doc["name"], "role": "user", "credits": 100}}
+
+
+@api_router.post("/auth/login")
+async def login(body: LoginIn):
+    email = body.email.strip().lower()
+    user = await db.users.find_one({"email": email})
+    if not user or not _verify_password(body.password, user["password_hash"]):
+        return JSONResponse({"error": "البريد أو كلمة المرور غير صحيحة."}, status_code=401)
+    if not user.get("is_active", True):
+        return JSONResponse({"error": "تم إيقاف هذا الحساب."}, status_code=403)
+    token, expires = _create_token(str(user["_id"]))
+    return {"access_token": token, "expires_at": expires.isoformat(), "user": {"id": str(user["_id"]), "email": user["email"], "name": user.get("name"), "role": user.get("role", "user"), "credits": int(user.get("credits", 0))}}
+
+
+@api_router.post("/auth/logout")
+async def logout(authorization: Optional[str] = Header(None)):
+    if authorization and authorization.lower().startswith("bearer "):
+        try:
+            payload = jwt.decode(authorization.split(" ", 1)[1].strip(), JWT_SECRET, algorithms=[JWT_ALGORITHM], options={"verify_exp": False})
+            jti, exp = payload.get("jti"), payload.get("exp")
+            if jti and exp:
+                await db.revoked_tokens.update_one({"jti": jti}, {"$set": {"jti": jti, "expires_at": datetime.fromtimestamp(exp, timezone.utc)}}, upsert=True)
+        except jwt.PyJWTError:
+            pass
+    return {"ok": True}
+
+
+@api_router.get("/auth/me")
+async def me(user: dict = Depends(get_current_user)):
+    return {
+        "id": uid(user),
+        "email": user["email"],
+        "name": user.get("name"),
+        "plan": user.get("plan", "free"),
+        "role": user.get("role", "user"),
+        "credits": int(user.get("credits", 0)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Chat (streaming) + conversations
+# ---------------------------------------------------------------------------
+class ChatRequest(BaseModel):
+    conversation_id: Optional[str] = None
+    message: str
+
+
+def _build_prompt(prior: List[dict], new_message: str) -> str:
+    new_message = new_message.strip()[:8000]
+    if not prior:
+        return new_message
+    lines = []
+    for m in prior[-24:]:
+        who = "المستخدم" if m["role"] == "user" else "المساعد"
+        lines.append(f"{who}: {str(m['content']).strip()[:4000]}")
+    transcript = "\n".join(lines)
+    return (
+        "سياق المحادثة السابقة:\n" f"{transcript}\n\n"
+        f"رسالة المستخدم الحالية: {new_message}\n\n"
+        "أجب على رسالة المستخدم الحالية مباشرةً مع مراعاة السياق."
+    )
+
+
+@api_router.post("/chat")
+async def chat(req: ChatRequest, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    message = (req.message or "").strip()
+    if not message:
+        async def err():
+            yield f"data: {json.dumps({'error': 'لا توجد رسالة.'})}\n\n"
+        return StreamingResponse(err(), media_type="text/event-stream")
+
+    # get or create conversation
+    conv = None
+    if req.conversation_id:
+        conv = await db.conversations.find_one({"id": req.conversation_id, "owner_id": owner})
+    if not conv:
+        conv = {"id": str(uuid.uuid4()), "owner_id": owner, "title": message[:60], "created_at": now().isoformat(), "updated_at": now().isoformat()}
+        await db.conversations.insert_one(dict(conv))
+    conversation_id = conv["id"]
+
+    prior = await db.messages.find({"conversation_id": conversation_id, "owner_id": owner}).sort("created_at", 1).to_list(200)
+    prompt = _build_prompt(prior, message)
+
+    # save the user message
+    await db.messages.insert_one({"id": str(uuid.uuid4()), "conversation_id": conversation_id, "owner_id": owner, "role": "user", "content": message, "created_at": now().isoformat()})
+    await db.conversations.update_one({"id": conversation_id}, {"$set": {"updated_at": now().isoformat()}})
+
+    chat_client = LlmChat(api_key=EMERGENT_LLM_KEY, session_id=conversation_id, system_message=SYSTEM_PROMPT).with_model(CHAT_MODEL_PROVIDER, CHAT_MODEL)
+
+    async def event_generator():
+        yield f"data: {json.dumps({'conversation_id': conversation_id})}\n\n"
+        text = ""
+        try:
+            async for event in chat_client.stream_message(UserMessage(text=prompt)):
+                if isinstance(event, TextDelta):
+                    if event.content:
+                        text += event.content
+                        yield f"data: {json.dumps({'delta': event.content})}\n\n"
+                elif isinstance(event, StreamDone):
+                    break
+            if not text.strip():
+                text = "لم يصل رد من النموذج. جرّب إعادة المحاولة."
+                yield f"data: {json.dumps({'delta': text})}\n\n"
+            await db.messages.insert_one({"id": str(uuid.uuid4()), "conversation_id": conversation_id, "owner_id": owner, "role": "assistant", "content": text, "created_at": now().isoformat()})
+            await db.conversations.update_one({"id": conversation_id}, {"$set": {"updated_at": now().isoformat()}})
+            yield "data: [DONE]\n\n"
+        except Exception as e:  # noqa: BLE001
+            logger.error("chat stream failed: %s", e)
+            if text.strip():
+                await db.messages.insert_one({"id": str(uuid.uuid4()), "conversation_id": conversation_id, "owner_id": owner, "role": "assistant", "content": text, "created_at": now().isoformat()})
+            yield f"data: {json.dumps({'error': 'تعذّر الحصول على إجابة. حاول مرة أخرى.'})}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"})
+
+
+@api_router.get("/conversations")
+async def list_conversations(search: str = "", user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    query = {"owner_id": owner}
+    if search.strip():
+        query["title"] = {"$regex": re.escape(search.strip()), "$options": "i"}
+    convs = await db.conversations.find(query).sort("updated_at", -1).to_list(200)
+    return [{"id": c["id"], "title": c.get("title") or "محادثة", "updated_at": c.get("updated_at")} for c in convs]
+
+
+@api_router.get("/conversations/{conversation_id}")
+async def get_conversation(conversation_id: str, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    conv = await db.conversations.find_one({"id": conversation_id, "owner_id": owner})
+    if not conv:
+        return JSONResponse({"error": "المحادثة غير موجودة."}, status_code=404)
+    msgs = await db.messages.find({"conversation_id": conversation_id, "owner_id": owner}).sort("created_at", 1).to_list(500)
+    return {"id": conversation_id, "title": conv.get("title"), "messages": [{"id": m["id"], "role": m["role"], "content": m["content"]} for m in msgs]}
+
+
+class RenameIn(BaseModel):
+    title: str
+
+
+@api_router.patch("/conversations/{conversation_id}")
+async def rename_conversation(conversation_id: str, body: RenameIn, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    res = await db.conversations.update_one({"id": conversation_id, "owner_id": owner}, {"$set": {"title": body.title.strip()[:80] or "محادثة"}})
+    if res.matched_count == 0:
+        return JSONResponse({"error": "المحادثة غير موجودة."}, status_code=404)
+    return {"ok": True}
+
+
+@api_router.delete("/conversations/{conversation_id}")
+async def delete_conversation(conversation_id: str, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    await db.messages.delete_many({"conversation_id": conversation_id, "owner_id": owner})
+    await db.conversations.delete_one({"id": conversation_id, "owner_id": owner})
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Credits helpers — pre-check + deduct-on-success
+# ---------------------------------------------------------------------------
+async def _user_credits(user_id: str) -> int:
+    u = await db.users.find_one({"_id": ObjectId(user_id)}, {"credits": 1})
+    return int((u or {}).get("credits", 0) or 0)
+
+
+async def _require_credits(user: dict, cost: int) -> None:
+    if user.get("role") == "admin":
+        return
+    if int(user.get("credits", 0) or 0) < int(cost):
+        raise HTTPException(status_code=402, detail=f"رصيد غير كافٍ. المطلوب {cost} نقطة.")
+
+
+async def _deduct_credits(user_id: str, amount: int, reason: str, meta: Optional[dict] = None) -> None:
+    if amount <= 0:
+        return
+    # Skip deduction for admins
+    u = await db.users.find_one({"_id": ObjectId(user_id)}, {"role": 1})
+    if u and (u.get("role") == "admin"):
+        return
+    await db.users.update_one({"_id": ObjectId(user_id)}, {"$inc": {"credits": -int(amount)}})
+    await db.credit_transactions.insert_one({
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "amount": -int(amount),
+        "reason": reason,
+        "meta": meta or {},
+        "created_at": now().isoformat(),
+    })
+
+
+# ---------------------------------------------------------------------------
+# Image generation via WaveSpeedAI (Pruna P-Image) -> object storage
+# ---------------------------------------------------------------------------
+class ImageRequest(BaseModel):
+    prompt: str
+    aspect_ratio: Optional[str] = "1:1"
+
+
+@api_router.get("/pricing")
+async def pricing():
+    """Public pricing sheet the frontend can render before submission."""
+    return {
+        "image": wavespeed.cost_image(),
+        "video_720p_per_second": wavespeed.usd_to_credits(wavespeed.PRICE_V_720_PER_S_USD),
+        "video_1080p_per_second": wavespeed.usd_to_credits(wavespeed.PRICE_V_1080_PER_S_USD),
+        "tts_per_1000_chars": wavespeed.usd_to_credits(wavespeed.PRICE_TTS_PER_1K_USD),
+        "min_video_seconds": wavespeed.V_MIN_SECONDS,
+        "max_video_seconds": wavespeed.V_MAX_SECONDS,
+        "voices": [{"key": k, **v} for k, v in wavespeed.AR_VOICES.items()],
+    }
+
+
+@api_router.post("/media/estimate")
+async def media_estimate(body: dict, user: dict = Depends(get_current_user)):
+    """Return an upfront cost estimate for a video job (image + chunks + optional TTS)."""
+    duration = int(body.get("duration_seconds") or wavespeed.V_MIN_SECONDS)
+    duration = max(wavespeed.V_MIN_SECONDS, min(wavespeed.V_MAX_SECONDS, duration))
+    resolution = body.get("resolution", "720p")
+    voice_text = (body.get("voice_over") or {}).get("text") or ""
+    audio_enabled = bool((body.get("voice_over") or {}).get("enabled", True)) and bool(voice_text)
+    video_cost = wavespeed.cost_video_seconds(duration, resolution)
+    tts_cost = wavespeed.cost_tts_chars(voice_text) if audio_enabled else 0
+    total = video_cost + tts_cost
+    return {
+        "duration_seconds": duration,
+        "resolution": resolution,
+        "video_cost": video_cost,
+        "tts_cost": tts_cost,
+        "total": total,
+        "user_credits": int(user.get("credits", 0) or 0),
+        "sufficient": user.get("role") == "admin" or int(user.get("credits", 0) or 0) >= total,
+        "chunks": wavespeed.plan_video_chunks(duration),
+    }
+
+
+@api_router.post("/images/generate")
+async def generate_image(req: ImageRequest, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    prompt = (req.prompt or "").strip()
+    if len(prompt) < 3:
+        return JSONResponse({"error": "اكتب وصفًا للصورة أولًا."}, status_code=400)
+    cost = wavespeed.cost_image()
+    try:
+        await _require_credits(user, cost)
+    except HTTPException as e:
+        return JSONResponse({"error": e.detail}, status_code=e.status_code)
+    try:
+        raw, mime = await media_pipeline.generate_image_bytes(prompt, aspect_ratio=req.aspect_ratio or "1:1")
+        ext = "png" if "png" in mime else ("jpg" if "jpe" in mime else "webp" if "webp" in mime else "png")
+        path = f"{APP_NAME}/uploads/{owner}/{uuid.uuid4()}.{ext}"
+        await run_in_threadpool(_put_object, path, raw, mime)
+    except Exception as e:  # noqa: BLE001
+        logger.error("image generation failed: %s", e)
+        return JSONResponse({"error": "تعذّر إنشاء الصورة. حاول مرة أخرى."}, status_code=502)
+
+    await _deduct_credits(owner, cost, "image", {"prompt": prompt[:200]})
+    record = {"id": str(uuid.uuid4()), "owner_id": owner, "prompt": prompt, "storage_path": path, "mime": mime, "cost": cost, "created_at": now().isoformat()}
+    await db.images.insert_one(dict(record))
+    return {"id": record["id"], "url": f"/api/files/{path}", "prompt": prompt, "created_at": record["created_at"], "cost": cost}
+
+
+class ImageUploadIn(BaseModel):
+    data: str  # base64
+    mime_type: str = "image/jpeg"
+
+
+@api_router.post("/images/upload")
+async def upload_image(body: ImageUploadIn, user: dict = Depends(get_current_user)):
+    """Upload a user-provided image (base64) and store it. Free — no credits."""
+    owner = uid(user)
+    try:
+        raw = base64.b64decode(body.data)
+    except Exception:
+        return JSONResponse({"error": "بيانات الصورة غير صالحة."}, status_code=400)
+    if not raw or len(raw) > 15 * 1024 * 1024:
+        return JSONResponse({"error": "الصورة كبيرة جدًا أو فارغة."}, status_code=400)
+    mime = (body.mime_type or "image/jpeg").lower()
+    ext = "png" if "png" in mime else ("jpg" if "jpe" in mime else "webp" if "webp" in mime else "jpg")
+    path = f"{APP_NAME}/uploads/{owner}/{uuid.uuid4()}.{ext}"
+    try:
+        await run_in_threadpool(_put_object, path, raw, mime)
+    except Exception as e:  # noqa: BLE001
+        logger.error("upload image failed: %s", e)
+        return JSONResponse({"error": "تعذّر رفع الصورة."}, status_code=502)
+    record = {"id": str(uuid.uuid4()), "owner_id": owner, "prompt": "", "storage_path": path, "mime": mime, "cost": 0, "created_at": now().isoformat(), "uploaded": True}
+    await db.images.insert_one(dict(record))
+    return {"id": record["id"], "url": f"/api/files/{path}", "created_at": record["created_at"]}
+
+
+@api_router.get("/images")
+async def list_images(user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    items = await db.images.find({"owner_id": owner}).sort("created_at", -1).to_list(200)
+    return [{"id": i["id"], "url": f"/api/files/{i['storage_path']}", "prompt": i.get("prompt"), "created_at": i.get("created_at")} for i in items]
+
+
+@api_router.delete("/images/{image_id}")
+async def delete_image(image_id: str, user: dict = Depends(get_current_user)):
+    await db.images.delete_one({"id": image_id, "owner_id": uid(user)})
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Video generation via WaveSpeedAI (Pruna P-Video) — async pipeline
+#   * Automatic chunking for durations > 20s (up to 60s)
+#   * Optional Arabic voice-over via Inworld TTS, merged with ffmpeg
+#   * Credits deducted only on successful completion
+# ---------------------------------------------------------------------------
+V_ORIENTATIONS = ["9:16", "16:9", "1:1"]
+V_RESOLUTIONS = ["720p", "1080p"]
+
+
+class VoiceOverIn(BaseModel):
+    enabled: bool = True
+    text: Optional[str] = ""
+    voice_key: str = "female_nour"
+    speaking_rate: float = 1.0
+
+
+class VideoCreateRequest(BaseModel):
+    prompt: str
+    duration_seconds: int = Field(default=wavespeed.V_MIN_SECONDS, ge=1, le=wavespeed.V_MAX_SECONDS)
+    resolution: str = "720p"
+    aspect_ratio: str = "9:16"
+    mode: Literal["text_to_video", "image_to_video"] = "text_to_video"
+    reference_image_id: Optional[str] = None  # points to a prior /images row
+    voice_over: Optional[VoiceOverIn] = None
+
+
+def _resolve_orientation(v: Optional[str]) -> str:
+    return v if v in V_ORIENTATIONS else "9:16"
+
+
+def _resolve_resolution(v: Optional[str]) -> str:
+    return v if v in V_RESOLUTIONS else "720p"
+
+
+async def _run_video_job(job_id: str, owner: str, req: VideoCreateRequest, ref_url: Optional[str], total_cost: int) -> None:
+    """Background task — runs the full pipeline and updates the job row."""
+    async def _emit(step: str, extra: dict):
+        await db.media_jobs.update_one(
+            {"id": job_id, "owner_id": owner},
+            {"$set": {"step": step, "updated_at": now().isoformat(), "meta": extra}},
+        )
+
+    try:
+        voice = None
+        if req.voice_over and req.voice_over.enabled and (req.voice_over.text or "").strip():
+            voice = {
+                "text": req.voice_over.text.strip(),
+                "voice_key": req.voice_over.voice_key,
+                "speaking_rate": float(req.voice_over.speaking_rate),
+            }
+
+        data = await media_pipeline.generate_video_bytes(
+            prompt=req.prompt.strip(),
+            duration_seconds=req.duration_seconds,
+            resolution=_resolve_resolution(req.resolution),
+            aspect_ratio=_resolve_orientation(req.aspect_ratio),
+            reference_image_url=ref_url,
+            voice_over=voice,
+            on_step=_emit,
+        )
+
+        path = f"{APP_NAME}/videos/{owner}/{job_id}.mp4"
+        await run_in_threadpool(_put_object, path, data, "video/mp4")
+        await db.videos.insert_one({
+            "job_id": job_id,
+            "owner_id": owner,
+            "storage_path": path,
+            "prompt": req.prompt,
+            "resolution": _resolve_resolution(req.resolution),
+            "orientation": _resolve_orientation(req.aspect_ratio),
+            "duration_seconds": req.duration_seconds,
+            "cost": total_cost,
+            "with_audio": bool(voice),
+            "created_at": now().isoformat(),
+        })
+        await _deduct_credits(owner, total_cost, "video", {"job_id": job_id, "duration": req.duration_seconds})
+        await db.media_jobs.update_one(
+            {"id": job_id, "owner_id": owner},
+            {"$set": {"status": "completed", "step": "done", "url": f"/api/files/{path}", "updated_at": now().isoformat()}},
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.error("video job %s failed: %s", job_id, e)
+        await db.media_jobs.update_one(
+            {"id": job_id, "owner_id": owner},
+            {"$set": {"status": "failed", "step": "error", "error": str(e)[:400], "updated_at": now().isoformat()}},
+        )
+
+
+@api_router.post("/media/video")
+async def create_video(req: VideoCreateRequest, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    prompt = (req.prompt or "").strip()
+    if len(prompt) < 3:
+        return JSONResponse({"error": "اكتب وصفًا للفيديو أولًا."}, status_code=400)
+    if len(prompt) > 2000:
+        return JSONResponse({"error": "الوصف طويل جدًا."}, status_code=400)
+    duration = max(wavespeed.V_MIN_SECONDS, min(wavespeed.V_MAX_SECONDS, int(req.duration_seconds)))
+    resolution = _resolve_resolution(req.resolution)
+    aspect_ratio = _resolve_orientation(req.aspect_ratio)
+    req.duration_seconds = duration
+    req.resolution = resolution
+    req.aspect_ratio = aspect_ratio
+
+    # Resolve reference image (I2V) to a public https URL if the mode requires it
+    ref_url: Optional[str] = None
+    if req.mode == "image_to_video":
+        if not req.reference_image_id:
+            return JSONResponse({"error": "أضف صورة مرجعية للوضع image-to-video."}, status_code=400)
+        img = await db.images.find_one({"id": req.reference_image_id, "owner_id": owner})
+        if not img:
+            return JSONResponse({"error": "الصورة المرجعية غير موجودة."}, status_code=404)
+        # WaveSpeed I2V requires a public https URL. Our storage serve URL is auth-gated.
+        # Use the raw object storage URL exposed by Emergent (public read while the storage_key is valid).
+        base = STORAGE_URL.rstrip("/")
+        ref_url = f"{base}/objects/{img['storage_path']}?storage_key={_init_storage()}"
+
+    # Cost calculation
+    video_cost = wavespeed.cost_video_seconds(duration, resolution)
+    tts_cost = 0
+    if req.voice_over and req.voice_over.enabled and (req.voice_over.text or "").strip():
+        tts_cost = wavespeed.cost_tts_chars(req.voice_over.text)
+    total_cost = video_cost + tts_cost
+
+    try:
+        await _require_credits(user, total_cost)
+    except HTTPException as e:
+        return JSONResponse({"error": e.detail, "cost": total_cost, "user_credits": int(user.get("credits", 0) or 0)}, status_code=e.status_code)
+
+    job_id = str(uuid.uuid4())
+    doc = {
+        "id": job_id,
+        "owner_id": owner,
+        "kind": "video",
+        "status": "processing",
+        "step": "queued",
+        "cost": total_cost,
+        "prompt": prompt,
+        "duration_seconds": duration,
+        "resolution": resolution,
+        "aspect_ratio": aspect_ratio,
+        "mode": req.mode,
+        "with_audio": bool(tts_cost),
+        "created_at": now().isoformat(),
+        "updated_at": now().isoformat(),
+    }
+    await db.media_jobs.insert_one(dict(doc))
+    asyncio.create_task(_run_video_job(job_id, owner, req, ref_url, total_cost))
+
+    return {"job_id": job_id, "status": "processing", "cost": total_cost, "chunks": wavespeed.plan_video_chunks(duration)}
+
+
+@api_router.get("/media/jobs/{job_id}")
+async def media_job_status(job_id: str, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    j = await db.media_jobs.find_one({"id": job_id, "owner_id": owner}, {"_id": 0})
+    if not j:
+        return JSONResponse({"error": "المهمة غير موجودة."}, status_code=404)
+    return j
+
+
+@api_router.get("/videos")
+async def list_videos(user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    items = await db.videos.find({"owner_id": owner, "storage_path": {"$exists": True}}).sort("created_at", -1).to_list(200)
+    return [{"id": v["job_id"], "url": f"/api/files/{v['storage_path']}", "prompt": v.get("prompt"), "resolution": v.get("resolution"), "orientation": v.get("orientation"), "duration_seconds": v.get("duration_seconds"), "with_audio": v.get("with_audio", False), "created_at": v.get("created_at")} for v in items]
+
+
+@api_router.delete("/videos/{job_id}")
+async def delete_video(job_id: str, user: dict = Depends(get_current_user)):
+    await db.videos.delete_one({"job_id": job_id, "owner_id": uid(user)})
+    await db.media_jobs.delete_one({"id": job_id, "owner_id": uid(user)})
+    return {"ok": True}
+
+
+# Legacy alias for older frontend paths (kept temporarily)
+@api_router.get("/video/status")
+async def video_status_legacy(id: str = "", user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    if not re.match(r"^[A-Za-z0-9_.\-]{4,128}$", id):
+        return JSONResponse({"error": "معرّف غير صالح."}, status_code=400)
+    j = await db.media_jobs.find_one({"id": id, "owner_id": owner}, {"_id": 0})
+    if j:
+        return j
+    v = await db.videos.find_one({"job_id": id, "owner_id": owner})
+    if v and v.get("storage_path"):
+        return {"status": "completed", "url": f"/api/files/{v['storage_path']}"}
+    return JSONResponse({"error": "الفيديو غير موجود."}, status_code=404)
+
+
+# ---------------------------------------------------------------------------
+# File serving (Bearer header or ?token= for web). Ownership verified via DB.
+# ---------------------------------------------------------------------------
+@api_router.get("/files/{path:path}")
+async def serve_file(path: str, authorization: Optional[str] = Header(None), token: str = ""):
+    tok = token or (authorization.split(" ", 1)[1].strip() if authorization and authorization.lower().startswith("bearer ") else "")
+    user = await _user_from_token(tok) if tok else None
+    if not user:
+        return Response("unauthorized", status_code=401)
+    owner = uid(user)
+    owns = await db.images.find_one({"owner_id": owner, "storage_path": path}) or await db.videos.find_one({"owner_id": owner, "storage_path": path})
+    if not owns:
+        return Response("not found", status_code=404)
+    try:
+        data, ctype = await run_in_threadpool(_get_object, path)
+    except Exception as e:  # noqa: BLE001
+        logger.error("serve_file failed: %s", e)
+        return Response("unavailable", status_code=502)
+    return Response(content=data, media_type=ctype, headers={"Cache-Control": "private, max-age=86400", "Accept-Ranges": "bytes"})
+
+
+# ---------------------------------------------------------------------------
+# AI App Builder — Design Intelligence (spec generation via gpt-5.4).
+# Layered so a real code-gen / sandbox / APK-build engine can plug in later.
+# ---------------------------------------------------------------------------
+APP_SPEC_SYSTEM = (
+    "أنت مصمم منتجات وتطبيقات موبايل محترف عالمي المستوى. مهمتك تحويل فكرة المستخدم إلى "
+    "مواصفات تصميم تطبيق كاملة وفاخرة. أعد فقط JSON صالحًا (بدون أي شرح أو Markdown أو ```).\n"
+    "المخطط (schema):\n"
+    "{"
+    "\"name\":str,\"tagline\":str,"
+    "\"style\":{\"vibe\":\"luxury|gaming|minimal|corporate|fashion|medical|food|social|finance|fitness|education\","
+    "\"colors\":{\"bg\":hex,\"surface\":hex,\"primary\":hex,\"accent\":hex,\"text\":hex,\"muted\":hex},"
+    "\"radius\":number,\"gradient\":[hex,hex]},"
+    "\"tabs\":[{\"id\":str,\"label\":str,\"icon\":\"home|search|heart|user|shopping-bag|grid|play|message-circle|settings|bell|plus-circle|map-pin|calendar|book|dollar-sign|activity\"}],"
+    "\"screens\":[{\"id\":str,\"tabId\":str,\"title\":str,\"components\":[Component]}]"
+    "}\n"
+    "أنواع Component المتاحة (استخدم type المناسب):\n"
+    "{type:\"profileHeader\",name,subtitle},"
+    "{type:\"hero\",title,subtitle,cta,action(screenId optional)},"
+    "{type:\"banner\",title,subtitle},"
+    "{type:\"search\",placeholder},"
+    "{type:\"chips\",items:[str]},"
+    "{type:\"sectionTitle\",title},"
+    "{type:\"stats\",items:[{label,value}]},"
+    "{type:\"cardGrid\",columns:2|3,items:[{title,subtitle,badge,action(screenId optional)}]},"
+    "{type:\"list\",items:[{title,subtitle,trailing,action}]},"
+    "{type:\"buttons\",items:[{label,variant:\"primary|secondary\",action}]},"
+    "{type:\"form\",fields:[{label,placeholder,type:\"text|email|password|number\"}],submit},"
+    "{type:\"text\",value}\n"
+    "قواعد: 3-5 tabs، ولكل tab شاشة أو أكثر، وكل شاشة 3-7 مكونات واقعية وثرية تناسب هوية التطبيق ونوعه. "
+    "اجعل الألوان متناسقة مع الـvibe (مثال: luxury = أسود/ذهبي، gaming = داكن/نيون). النصوص بلغة فكرة المستخدم."
+)
+
+
+def _extract_json(text: str) -> dict:
+    text = (text or "").strip()
+    if "```" in text:
+        text = re.sub(r"```[a-zA-Z]*", "", text).replace("```", "").strip()
+    a, b = text.find("{"), text.rfind("}")
+    if a >= 0 and b > a:
+        text = text[a:b + 1]
+    return json.loads(text)
+
+
+async def _generate_spec(idea: str, prior_spec: Optional[dict] = None, instruction: Optional[str] = None) -> dict:
+    chat = LlmChat(api_key=EMERGENT_LLM_KEY, session_id=f"app-{uuid.uuid4()}", system_message=APP_SPEC_SYSTEM).with_model("openai", "gpt-5.4")
+    if prior_spec and instruction:
+        prompt = (
+            "التصميم الحالي (JSON):\n" + json.dumps(prior_spec, ensure_ascii=False) +
+            "\n\nطلب التعديل من المستخدم: " + instruction +
+            "\n\nطبّق هذا التعديل فقط مع الحفاظ على بقية التصميم، وأعد كامل JSON المحدّث بنفس المخطط."
+        )
+    else:
+        prompt = "فكرة التطبيق: " + idea + "\nأنشئ تصميمًا كاملًا وفاخرًا."
+    resp = await chat.send_message(UserMessage(text=prompt))
+    return _extract_json(resp if isinstance(resp, str) else str(resp))
+
+
+class AppGenerateIn(BaseModel):
+    idea: str
+
+
+class AppEditIn(BaseModel):
+    instruction: str
+
+
+@api_router.post("/apps/generate")
+async def app_generate(body: AppGenerateIn, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    idea = (body.idea or "").strip()
+    if len(idea) < 3:
+        return JSONResponse({"error": "اكتب فكرة التطبيق أولًا."}, status_code=400)
+    try:
+        spec = await _generate_spec(idea)
+    except Exception as e:  # noqa: BLE001
+        logger.error("app spec generation failed: %s", e)
+        return JSONResponse({"error": "تعذّر إنشاء التصميم. حاول مرة أخرى."}, status_code=502)
+    pid = str(uuid.uuid4())
+    ts = now().isoformat()
+    name = spec.get("name") or idea[:40]
+    await db.app_projects.insert_one({"id": pid, "owner_id": owner, "name": name, "idea": idea, "current_version": 1, "created_at": ts, "updated_at": ts})
+    await db.app_versions.insert_one({"id": str(uuid.uuid4()), "project_id": pid, "owner_id": owner, "version_no": 1, "spec": spec, "created_at": ts})
+    return {"project_id": pid, "name": name, "spec": spec, "version_no": 1}
+
+
+class AppGenerateFromImageIn(BaseModel):
+    image_id: str
+    idea: Optional[str] = ""
+
+
+@api_router.post("/apps/generate-from-image")
+async def app_generate_from_image(body: AppGenerateFromImageIn, user: dict = Depends(get_current_user)):
+    """Vision AI: analyse an uploaded reference image and produce an app spec in a
+    single GPT-5.4 call that returns the full spec JSON directly. Faster than the
+    two-call describe-then-spec pattern and safely under the ingress deadline."""
+    owner = uid(user)
+    img = await db.images.find_one({"id": body.image_id, "owner_id": owner})
+    if not img:
+        return JSONResponse({"error": "الصورة المرجعية غير موجودة."}, status_code=404)
+    try:
+        raw, _mime = await run_in_threadpool(_get_object, img["storage_path"])
+    except Exception as e:  # noqa: BLE001
+        logger.error("read image failed: %s", e)
+        return JSONResponse({"error": "تعذّر قراءة الصورة."}, status_code=502)
+    b64 = base64.b64encode(raw).decode("ascii")
+    hint = (body.idea or "").strip()
+
+    combined_prompt = (
+        "انظر إلى الصورة المرفقة، واستخلص منها هوية تطبيق موبايل يناسبها (نوع، ألوان، طابع، ميزات، شاشات).\n"
+        + (f"ملاحظات إضافية من المستخدم: {hint}\n" if hint else "")
+        + "\nأنشئ مواصفات تصميم تطبيق كاملة وفاخرة تناسب هذه الصورة، والتزم الآن حرفيًا بمخطط JSON المذكور في تعليماتك."
+    )
+    try:
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"vision-spec-{uuid.uuid4()}",
+            system_message=APP_SPEC_SYSTEM,
+        ).with_model("openai", "gpt-5.4")
+        resp = await chat.send_message(UserMessage(text=combined_prompt, file_contents=[ImageContent(b64)]))
+        spec = _extract_json(resp if isinstance(resp, str) else str(resp))
+    except Exception as e:  # noqa: BLE001
+        logger.error("vision spec generation failed: %s", e)
+        return JSONResponse({"error": "تعذّر تحليل الصورة. حاول مجددًا."}, status_code=502)
+
+    pid = str(uuid.uuid4())
+    ts = now().isoformat()
+    name = spec.get("name") or (hint[:40] or "تطبيق من صورة")
+    idea_for_edits = (hint + "\nمشتق من صورة مرجعية.").strip()
+    await db.app_projects.insert_one({"id": pid, "owner_id": owner, "name": name, "idea": idea_for_edits, "source_image_id": body.image_id, "current_version": 1, "created_at": ts, "updated_at": ts})
+    await db.app_versions.insert_one({"id": str(uuid.uuid4()), "project_id": pid, "owner_id": owner, "version_no": 1, "spec": spec, "created_at": ts})
+    return {"project_id": pid, "name": name, "spec": spec, "version_no": 1}
+
+
+@api_router.post("/apps/{pid}/edit")
+async def app_edit(pid: str, body: AppEditIn, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    project = await db.app_projects.find_one({"id": pid, "owner_id": owner})
+    if not project:
+        return JSONResponse({"error": "المشروع غير موجود."}, status_code=404)
+    instruction = (body.instruction or "").strip()
+    if len(instruction) < 2:
+        return JSONResponse({"error": "اكتب طلب التعديل."}, status_code=400)
+    latest = await db.app_versions.find({"project_id": pid, "owner_id": owner}).sort("version_no", -1).to_list(1)
+    prior = latest[0]["spec"] if latest else None
+    try:
+        spec = await _generate_spec(project["idea"], prior_spec=prior, instruction=instruction)
+    except Exception as e:  # noqa: BLE001
+        logger.error("app edit failed: %s", e)
+        return JSONResponse({"error": "تعذّر تطبيق التعديل. حاول مرة أخرى."}, status_code=502)
+    n = int(project.get("current_version", 1)) + 1
+    ts = now().isoformat()
+    await db.app_versions.insert_one({"id": str(uuid.uuid4()), "project_id": pid, "owner_id": owner, "version_no": n, "spec": spec, "created_at": ts})
+    await db.app_projects.update_one({"id": pid}, {"$set": {"current_version": n, "updated_at": ts, "name": spec.get("name") or project["name"]}})
+    return {"spec": spec, "version_no": n}
+
+
+@api_router.get("/apps")
+async def list_apps(user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    projects = await db.app_projects.find({"owner_id": owner}).sort("updated_at", -1).to_list(100)
+    out = []
+    for p in projects:
+        latest = await db.app_versions.find({"project_id": p["id"]}).sort("version_no", -1).to_list(1)
+        style = (latest[0]["spec"].get("style") if latest else {}) or {}
+        out.append({"id": p["id"], "name": p["name"], "updated_at": p.get("updated_at"), "version_no": p.get("current_version", 1), "colors": style.get("colors"), "vibe": style.get("vibe")})
+    return out
+
+
+@api_router.get("/apps/{pid}")
+async def get_app(pid: str, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    project = await db.app_projects.find_one({"id": pid, "owner_id": owner})
+    if not project:
+        return JSONResponse({"error": "المشروع غير موجود."}, status_code=404)
+    versions = await db.app_versions.find({"project_id": pid, "owner_id": owner}).sort("version_no", -1).to_list(100)
+    latest = versions[0] if versions else None
+    return {
+        "id": pid, "name": project["name"], "idea": project["idea"], "current_version": project.get("current_version", 1),
+        "spec": latest["spec"] if latest else None,
+        "versions": [{"version_no": v["version_no"], "created_at": v.get("created_at")} for v in versions],
+    }
+
+
+@api_router.get("/apps/{pid}/versions/{n}")
+async def get_app_version(pid: str, n: int, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    v = await db.app_versions.find_one({"project_id": pid, "owner_id": owner, "version_no": n})
+    if not v:
+        return JSONResponse({"error": "الإصدار غير موجود."}, status_code=404)
+    return {"spec": v["spec"], "version_no": n}
+
+
+@api_router.delete("/apps/{pid}")
+async def delete_app(pid: str, user: dict = Depends(get_current_user)):
+    owner = uid(user)
+    await db.app_versions.delete_many({"project_id": pid, "owner_id": owner})
+    await db.app_projects.delete_one({"id": pid, "owner_id": owner})
+    return {"ok": True}
+
+
 @api_router.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "AI M580 backend", "chat_model": CHAT_MODEL, "image_model": IMAGE_MODEL, "video_model": None}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.dict()
-    status_obj = StatusCheck(**status_dict)
-    _ = await db.status_checks.insert_one(status_obj.dict())
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    status_checks = await db.status_checks.find().to_list(1000)
-    return [StatusCheck(**status_check) for status_check in status_checks]
+# ---------------------------------------------------------------------------
+# Admin panel — role-protected. All routes require role=="admin".
+# ---------------------------------------------------------------------------
+class AdminSetCreditsIn(BaseModel):
+    credits: int = Field(ge=0, le=10_000_000)
 
-# Include the router in the main app
+
+class AdminSetRoleIn(BaseModel):
+    role: Literal["user", "admin"]
+
+
+class AdminSetActiveIn(BaseModel):
+    is_active: bool
+
+
+def _user_public(u: dict) -> dict:
+    return {
+        "id": str(u["_id"]),
+        "email": u["email"],
+        "name": u.get("name"),
+        "role": u.get("role", "user"),
+        "credits": int(u.get("credits", 0)),
+        "plan": u.get("plan", "free"),
+        "is_active": bool(u.get("is_active", True)),
+        "created_at": u.get("created_at"),
+    }
+
+
+@api_router.get("/admin/stats")
+async def admin_stats(_: dict = Depends(get_admin_user)):
+    total_users = await db.users.count_documents({})
+    active_users = await db.users.count_documents({"is_active": {"$ne": False}})
+    admins = await db.users.count_documents({"role": "admin"})
+    conversations = await db.conversations.count_documents({})
+    messages = await db.messages.count_documents({})
+    images = await db.images.count_documents({})
+    videos = await db.videos.count_documents({})
+    apps = await db.app_projects.count_documents({})
+    total_credits = 0
+    async for u in db.users.find({}, {"credits": 1, "_id": 0}):
+        total_credits += int(u.get("credits", 0) or 0)
+    return {
+        "users": total_users,
+        "active_users": active_users,
+        "admins": admins,
+        "conversations": conversations,
+        "messages": messages,
+        "images": images,
+        "videos": videos,
+        "apps": apps,
+        "total_credits": total_credits,
+    }
+
+
+@api_router.get("/admin/users")
+async def admin_list_users(search: str = "", limit: int = 100, admin: dict = Depends(get_admin_user)):
+    query: dict = {}
+    s = (search or "").strip()
+    if s:
+        query["$or"] = [
+            {"email": {"$regex": re.escape(s), "$options": "i"}},
+            {"name": {"$regex": re.escape(s), "$options": "i"}},
+        ]
+    limit = max(1, min(500, limit))
+    users = await db.users.find(query).sort("created_at", -1).to_list(limit)
+    return [_user_public(u) for u in users]
+
+
+@api_router.get("/admin/users/{user_id}")
+async def admin_get_user(user_id: str, admin: dict = Depends(get_admin_user)):
+    try:
+        u = await db.users.find_one({"_id": ObjectId(user_id)})
+    except Exception:
+        u = None
+    if not u:
+        return JSONResponse({"error": "المستخدم غير موجود."}, status_code=404)
+    return _user_public(u)
+
+
+@api_router.patch("/admin/users/{user_id}/credits")
+async def admin_set_credits(user_id: str, body: AdminSetCreditsIn, admin: dict = Depends(get_admin_user)):
+    try:
+        res = await db.users.update_one({"_id": ObjectId(user_id)}, {"$set": {"credits": int(body.credits)}})
+    except Exception:
+        return JSONResponse({"error": "معرّف غير صالح."}, status_code=400)
+    if res.matched_count == 0:
+        return JSONResponse({"error": "المستخدم غير موجود."}, status_code=404)
+    await _audit(uid(admin), "admin.set_credits", {"target": user_id, "credits": int(body.credits)})
+    return {"ok": True, "credits": int(body.credits)}
+
+
+@api_router.patch("/admin/users/{user_id}/role")
+async def admin_set_role(user_id: str, body: AdminSetRoleIn, admin: dict = Depends(get_admin_user)):
+    if str(admin["_id"]) == user_id and body.role != "admin":
+        return JSONResponse({"error": "لا يمكنك إزالة دور المشرف عن نفسك."}, status_code=400)
+    try:
+        res = await db.users.update_one({"_id": ObjectId(user_id)}, {"$set": {"role": body.role}})
+    except Exception:
+        return JSONResponse({"error": "معرّف غير صالح."}, status_code=400)
+    if res.matched_count == 0:
+        return JSONResponse({"error": "المستخدم غير موجود."}, status_code=404)
+    await _audit(uid(admin), "admin.set_role", {"target": user_id, "role": body.role})
+    return {"ok": True, "role": body.role}
+
+
+@api_router.patch("/admin/users/{user_id}/active")
+async def admin_set_active(user_id: str, body: AdminSetActiveIn, admin: dict = Depends(get_admin_user)):
+    if str(admin["_id"]) == user_id and not body.is_active:
+        return JSONResponse({"error": "لا يمكنك إيقاف حسابك."}, status_code=400)
+    try:
+        res = await db.users.update_one({"_id": ObjectId(user_id)}, {"$set": {"is_active": bool(body.is_active)}})
+    except Exception:
+        return JSONResponse({"error": "معرّف غير صالح."}, status_code=400)
+    if res.matched_count == 0:
+        return JSONResponse({"error": "المستخدم غير موجود."}, status_code=404)
+    await _audit(uid(admin), "admin.set_active", {"target": user_id, "is_active": bool(body.is_active)})
+    return {"ok": True, "is_active": bool(body.is_active)}
+
+
+@api_router.delete("/admin/users/{user_id}")
+async def admin_delete_user(user_id: str, admin: dict = Depends(get_admin_user)):
+    if str(admin["_id"]) == user_id:
+        return JSONResponse({"error": "لا يمكنك حذف حسابك."}, status_code=400)
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        return JSONResponse({"error": "معرّف غير صالح."}, status_code=400)
+    target = await db.users.find_one({"_id": oid})
+    if not target:
+        return JSONResponse({"error": "المستخدم غير موجود."}, status_code=404)
+    owner = user_id
+    await db.messages.delete_many({"owner_id": owner})
+    await db.conversations.delete_many({"owner_id": owner})
+    await db.images.delete_many({"owner_id": owner})
+    await db.videos.delete_many({"owner_id": owner})
+    await db.app_versions.delete_many({"owner_id": owner})
+    await db.app_projects.delete_many({"owner_id": owner})
+    await db.users.delete_one({"_id": oid})
+    await _audit(uid(admin), "admin.delete_user", {"target": user_id, "email": target.get("email")})
+    return {"ok": True}
+
+
+@api_router.get("/admin/logs")
+async def admin_logs(limit: int = 200, _: dict = Depends(get_admin_user)):
+    limit = max(1, min(1000, limit))
+    logs = await db.audit_logs.find({}).sort("created_at", -1).to_list(limit)
+    return [{"id": l["id"], "user_id": l.get("user_id"), "action": l.get("action"), "meta": l.get("meta", {}), "created_at": l.get("created_at")} for l in logs]
+
+
+@api_router.get("/admin/content/images")
+async def admin_list_images(limit: int = 100, _: dict = Depends(get_admin_user)):
+    limit = max(1, min(500, limit))
+    items = await db.images.find({}).sort("created_at", -1).to_list(limit)
+    return [{"id": i["id"], "owner_id": i.get("owner_id"), "prompt": i.get("prompt"), "url": f"/api/files/{i['storage_path']}", "created_at": i.get("created_at")} for i in items]
+
+
+@api_router.get("/admin/content/videos")
+async def admin_list_videos(limit: int = 100, _: dict = Depends(get_admin_user)):
+    limit = max(1, min(500, limit))
+    items = await db.videos.find({"storage_path": {"$exists": True}}).sort("created_at", -1).to_list(limit)
+    return [{"id": v["job_id"], "owner_id": v.get("owner_id"), "prompt": v.get("prompt"), "url": f"/api/files/{v['storage_path']}", "created_at": v.get("created_at")} for v in items]
+
+
 app.include_router(api_router)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+
+@app.on_event("startup")
+async def _startup():
+    try:
+        await db.users.create_index("email", unique=True)
+        await db.revoked_tokens.create_index("expires_at", expireAfterSeconds=0)
+        await db.audit_logs.create_index("created_at")
+        await db.conversations.create_index([("owner_id", 1), ("updated_at", -1)])
+        await db.messages.create_index([("conversation_id", 1), ("created_at", 1)])
+        await db.images.create_index([("owner_id", 1), ("created_at", -1)])
+        await db.videos.create_index([("owner_id", 1), ("created_at", -1)])
+        await db.videos.create_index("job_id")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("index setup: %s", e)
+    # Seed initial admin
+    try:
+        admin_email = (os.environ.get("ADMIN_EMAIL") or "").strip().lower()
+        admin_password = os.environ.get("ADMIN_PASSWORD") or ""
+        if admin_email and admin_password:
+            existing = await db.users.find_one({"email": admin_email})
+            if not existing:
+                doc = {
+                    "email": admin_email,
+                    "name": "Admin",
+                    "password_hash": _hash_password(admin_password),
+                    "plan": "pro",
+                    "role": "admin",
+                    "credits": 1_000_000,
+                    "is_active": True,
+                    "created_at": now().isoformat(),
+                }
+                await db.users.insert_one(doc)
+                logger.info("initial admin seeded: %s", admin_email)
+            else:
+                # Ensure role/active/credits on the seeded admin without touching password
+                updates = {}
+                if existing.get("role") != "admin":
+                    updates["role"] = "admin"
+                if not existing.get("is_active", True):
+                    updates["is_active"] = True
+                if int(existing.get("credits", 0)) < 1_000_000:
+                    updates["credits"] = 1_000_000
+                if updates:
+                    await db.users.update_one({"_id": existing["_id"]}, {"$set": updates})
+                    logger.info("admin ensured: %s (%s)", admin_email, updates)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("admin seed: %s", e)
+    try:
+        await run_in_threadpool(_init_storage)
+        logger.info("object storage initialised")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("object storage init deferred: %s", e)
+
 
 @app.on_event("shutdown")
-async def shutdown_db_client():
+async def _shutdown():
     client.close()

@@ -1,0 +1,64 @@
+{
+  "summary": "AI M580 backend regression: 19/21 pytest tests passing on the live preview URL. All auth (register/login/me), admin RBAC (403 for non-admin on 7 endpoints), admin CRUD (credits/role/active/delete/logs/stats/user-search), pricing sheet, media/estimate math + chunk planning (25s->[13,12], 30s->[15,15]), image upload (no credit deduction), image generation via WaveSpeed T2I (Pruna P-Image) with correct 5-credit deduction, and 25s video chunk planning + cancel all pass. Two anomalies remain: (a) POST /api/apps/generate-from-image returns 502 at the ingress on cold path — chains 2 sequential gpt-5.4 calls (vision describe + spec) that exceed the ~60s ingress cap; marked xfail. (b) POST /api/media/video with duration=4 returned WaveSpeed HTTP 429 Too Many Requests on the user's WAVESPEED_API_KEY at time of test, so end-to-end video generation could not be confirmed (backend wiring itself is correct — job creation, chunk plan, background pipeline, failure recording all work).",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "POST /api/apps/generate-from-image",
+        "issue": "Blocking chain of two sequential gpt-5.4 calls (vision -> spec) frequently exceeds the ingress 60s window and surfaces to clients as HTTP 502 Bad Gateway. The backend job itself may still finish, but the caller never gets the response. Recommend converting this endpoint to the same job-pattern used by /api/media/video (POST returns job_id immediately, poll GET /api/apps/jobs/{id}), or at minimum run the two LLM calls concurrently where possible and cap prompt+response size.",
+        "priority": "HIGH"
+      },
+      {
+        "endpoint": "POST /api/media/video (WaveSpeed T2V)",
+        "issue": "Live 4s/720p job failed with backend-recorded error: \"Client error '429 Too Many Requests' for url 'https://api.wavespeed.ai/api/v3/pruna-ai/p-video/text-to-video'\". This is upstream WaveSpeed throttling on the configured WAVESPEED_API_KEY; backend has no retry/backoff or user-facing 'rate-limited' translation. Consider: (1) small retry-with-backoff on 429 in wavespeed.submit(), (2) surface a clearer Arabic error message to the user in _run_video_job when the failure is a 429.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": [
+      {
+        "endpoint": "GET /api/pricing",
+        "issue": "Returns min_video_seconds=4 and max_video_seconds=60 as documented, but there is no server-side validation preventing chunks of <4s when a duration slightly above 20 forces a small tail (e.g. 21 -> [11,10]). Not a bug per Pruna P-Video docs (accepts >=1s per chunk) but worth confirming with WaveSpeed that 1..3s chunks are supported."
+      },
+      {
+        "endpoint": "DELETE /api/videos/{job_id}",
+        "issue": "Deletes the media_jobs + videos rows but does not attempt to cancel any in-flight WaveSpeed prediction. If a user deletes a job during processing, the paid WaveSpeed generation still completes and the storage upload/deduction path silently fails on the missing job row (caught by broad except). Consider tracking upstream request IDs and calling WaveSpeed cancel."
+      },
+      {
+        "endpoint": "POST /api/images/generate",
+        "issue": "Behaviour confirms _require_credits bypass for admin but _deduct_credits still runs — admin lost exactly 5 credits on the test call. This matches the current code but contradicts the intuitive 'admin free' assumption. If unintended, either skip deduction when role=='admin' or drop the require bypass. If intended, add a code comment."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_ai_m580_backend.py",
+    "/app/test_reports/pytest/ai_m580_results.xml"
+  ],
+  "action_items": [
+    "Convert POST /api/apps/generate-from-image to an async job (job_id + poll) OR parallelise the vision & spec LLM calls and shorten prompts so total wall-time stays under 60s (currently causing ingress 502).",
+    "Add 429-aware retry/backoff (e.g. httpx-retry, exponential 2s/4s/8s, max 3) inside wavespeed.submit() and wavespeed.poll_until_done(). Surface a friendly Arabic message from _run_video_job for 429 (e.g. 'خدمة الفيديو مشغولة، جرّب بعد قليل').",
+    "Decide the intended behaviour for admin credit deduction on /images/generate. If admin should be free, wrap _deduct_credits with 'if user.get(\"role\") != \"admin\"'.",
+    "Consider tracking WaveSpeed prediction ids on media_jobs so DELETE /videos/{id} can cancel upstream and stop incurring cost.",
+    "The live WaveSpeed 4s T2V end-to-end path could not be confirmed today due to 429. Once the retry/backoff lands, re-run test_18_video_4s_e2e (single call, ~40-90s)."
+  ],
+  "critical_code_review_comments": [
+    "server.py is ~1170 lines — starting to be too large; consider splitting auth, chat, media, admin, apps into separate routers/modules.",
+    "unused import `httpx` in server.py (line 31).",
+    "media_pipeline._run_video_job writes _deduct_credits + insert videos + storage upload without a rollback path — if storage put succeeds but _deduct_credits raises, credits are silently untouched and the file is orphaned.",
+    "wavespeed.submit()/poll_until_done() have no jitter/retry; a single 5xx or 429 kills the whole chunk chain (relevant for 60s videos that chunk into 3 x 20s calls).",
+    "generate-from-image builds ref_url via `_init_storage()` in the request handler when mode==image_to_video — that runs sync requests on the event loop (should be `await run_in_threadpool`)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_ai_m580_backend.py (new regression suite)"
+  ],
+  "success_rate": {"backend": "90.5%", "frontend": "N/A (backend-only run)"},
+  "seed_data_creation": "One temporary TEST_user_*@example.com account is created per run and deleted in test_99. Admin user (hzamm586@gmail.com) is auto-seeded by backend startup and is unchanged.",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Regression suite lives at /app/backend/tests/test_ai_m580_backend.py; run with `SKIP_REAL_VIDEO=1 python -m pytest backend/tests/test_ai_m580_backend.py -v -o addopts=` to skip the live WaveSpeed T2V call and save money. To validate a fix for the 502 on /api/apps/generate-from-image, remove the xfail branch in test_16. WaveSpeed 429s are transient — test_18 (single 4s/720p, ~80 credits admin) can be retried after adding backend retry/backoff. The pytest.ini in /app/backend forces xdist + loadscope which breaks module-level shared `_state`; that's why we override with `-o addopts=` in the runner.",
+  "rca_of_issue": "1) 502 on /api/apps/generate-from-image: reproduced with tokens for the correct owner. Backend chains vision.send_message() and _generate_spec() serially; each gpt-5.4 call is 20-40s, total > ingress 60s cap => 502. Backend job may or may not have persisted (needs investigation). Mitigation: async job pattern like /media/video. 2) test_18 video failure: WaveSpeed API responded 429 on POST /pruna-ai/p-video/text-to-video. Backend correctly recorded the failure on the job row (status=failed, step=error, error string preserved), so error handling works — the failure is external. Mitigation: add retry/backoff in wavespeed.submit()."
+}

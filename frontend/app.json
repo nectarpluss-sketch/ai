@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "frontend",
+    "name": "AI M580",
     "slug": "frontend",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -10,7 +10,10 @@
     "newArchEnabled": true,
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.emergent.aicore.d2vh4t"
+      "bundleIdentifier": "com.emergent.aicore.d2vh4t",
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "اختيار صورة مرجعية لإنشاء الفيديو أو التطبيق"
+      }
     },
     "android": {
       "adaptiveIcon": {
@@ -18,7 +21,8 @@
         "backgroundColor": "#000000"
       },
       "edgeToEdgeEnabled": true,
-      "package": "com.emergent.aicore.d2vh4t"
+      "package": "com.emergent.aicore.d2vh4t",
+      "permissions": ["INTERNET"]
     },
     "web": {
       "bundler": "metro",
@@ -34,6 +38,13 @@
           "imageWidth": 200,
           "resizeMode": "contain",
           "backgroundColor": "#000000"
+        }
+      ],
+      "expo-video",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "اختيار صورة مرجعية لإنشاء الفيديو أو التطبيق"
         }
       ]
     ],
