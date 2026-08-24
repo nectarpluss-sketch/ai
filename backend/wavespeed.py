@@ -90,8 +90,18 @@ def plan_video_chunks(duration_s: int) -> list[int]:
 
 # ---------------------------------------------------------------------------
 # Low-level submit + poll
+#
+# BILLING SAFETY: WaveSpeed docs explicitly warn — never blindly retry the
+# submission POST because a request that was accepted+billed but returned a
+# 5xx to the client would be double-billed on retry. So `submit()` retries
+# ONLY on 429 (rate limit — request was rejected before billing) and pre-send
+# ConnectError (socket never opened). Anything that could have reached the
+# billing engine (5xx / read timeout after send) is surfaced immediately and
+# the caller decides whether to retry manually.
+# The result GET, however, is fully idempotent — `poll_until_done` retries
+# freely on 429/5xx/timeouts.
 # ---------------------------------------------------------------------------
-_TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
+_POLL_RETRY_STATUSES = {429, 500, 502, 503, 504}
 
 
 async def submit(model_id: str, payload: dict) -> str:
@@ -99,31 +109,56 @@ async def submit(model_id: str, payload: dict) -> str:
         raise RuntimeError("WAVESPEED_API_KEY missing")
     delay = 3.0
     last_err: Optional[Exception] = None
-    for attempt in range(5):
+    for attempt in range(3):
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10)) as c:
                 r = await c.post(f"{BASE_URL}/{model_id}", headers=_headers(), json=payload)
-            if r.status_code in _TRANSIENT_STATUSES:
-                # honour Retry-After if present
-                ra = r.headers.get("Retry-After")
-                wait = float(ra) if ra and ra.replace(".", "", 1).isdigit() else delay
-                last_err = RuntimeError(f"WaveSpeed {r.status_code}: {r.text[:200]}")
-                await asyncio.sleep(min(wait, 30.0))
-                delay = min(delay * 1.7, 20.0)
-                continue
-            r.raise_for_status()
-            body = r.json()
-            if body.get("code") not in (None, 200):
-                raise RuntimeError(body.get("message") or "WaveSpeed submission failed")
-            data = body.get("data") or body
-            req_id = data.get("id") or data.get("request_id")
-            if not req_id:
-                raise RuntimeError("WaveSpeed response missing task ID")
-            return str(req_id)
-        except (httpx.RequestError, httpx.TimeoutException) as e:
+        except httpx.ConnectError as e:
+            # Socket never opened — the request could not have reached the
+            # billing engine, so retrying is safe.
             last_err = e
             await asyncio.sleep(delay)
             delay = min(delay * 1.7, 20.0)
+            continue
+        except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout, httpx.TimeoutException) as e:
+            # Request may have been accepted server-side and billed even though
+            # the client did not read the response back. DO NOT RETRY.
+            raise RuntimeError(f"WaveSpeed submit timed out — no retry to avoid double billing: {e}")
+
+        # Try to parse JSON regardless of status — WaveSpeed sends structured
+        # error bodies even on 400/401/402 so we can surface a real message.
+        try:
+            body = r.json()
+        except Exception:  # noqa: BLE001
+            body = {"code": r.status_code, "message": r.text[:400]}
+        code = int(body.get("code") or r.status_code)
+        message = str(body.get("message") or "").strip()
+
+        if "insufficient credits" in message.lower():
+            raise RuntimeError("رصيد حساب WaveSpeed غير كافٍ — يرجى شحن رصيد الحساب لدى المزوّد.")
+
+        # ONLY 429 is safe to retry on submission — WaveSpeed did not accept
+        # the request so no billing occurred.
+        if r.status_code == 429:
+            ra = r.headers.get("Retry-After")
+            wait = float(ra) if ra and ra.replace(".", "", 1).isdigit() else delay
+            last_err = RuntimeError(f"WaveSpeed 429: {message[:200] or 'rate limit'}")
+            await asyncio.sleep(min(wait, 30.0))
+            delay = min(delay * 1.7, 20.0)
+            continue
+
+        # Anything else — including 5xx — is surfaced immediately. Retrying a
+        # 5xx would risk duplicate billing if the request had already been
+        # accepted by the billing engine.
+        if r.status_code >= 400 or code not in (0, 200):
+            raise RuntimeError(f"WaveSpeed {r.status_code}: {message or r.text[:200] or 'unknown error'}")
+
+        data = body.get("data") or body
+        req_id = data.get("id") or data.get("request_id")
+        if not req_id:
+            raise RuntimeError("WaveSpeed response missing task ID")
+        return str(req_id)
+
     raise RuntimeError(f"WaveSpeed submit failed after retries: {last_err}")
 
 
@@ -135,10 +170,11 @@ async def poll_until_done(request_id: str, timeout_s: int = 900, on_progress=Non
             try:
                 r = await c.get(f"{BASE_URL}/predictions/{request_id}/result", headers=_headers())
             except (httpx.RequestError, httpx.TimeoutException):
+                # GET is idempotent — always safe to retry.
                 await asyncio.sleep(delay)
                 delay = min(delay * 1.4, 8.0)
                 continue
-            if r.status_code in _TRANSIENT_STATUSES:
+            if r.status_code in _POLL_RETRY_STATUSES:
                 ra = r.headers.get("Retry-After")
                 wait = float(ra) if ra and ra.replace(".", "", 1).isdigit() else delay
                 await asyncio.sleep(min(wait, 30.0))
@@ -163,9 +199,9 @@ async def poll_until_done(request_id: str, timeout_s: int = 900, on_progress=Non
 
 
 # ---------------------------------------------------------------------------
-# High-level convenience wrappers
+# High-level convenience wrappers — return (url, prediction_id) for auditability
 # ---------------------------------------------------------------------------
-async def generate_image(prompt: str, aspect_ratio: str = "1:1", size: int = 1024) -> str:
+async def generate_image(prompt: str, aspect_ratio: str = "1:1", size: int = 1024) -> tuple[str, str]:
     payload = {
         "prompt": prompt,
         "aspect_ratio": aspect_ratio,
@@ -178,10 +214,10 @@ async def generate_image(prompt: str, aspect_ratio: str = "1:1", size: int = 102
     outputs = await poll_until_done(rid, timeout_s=240)
     if not outputs:
         raise RuntimeError("empty output")
-    return outputs[0]
+    return outputs[0], rid
 
 
-async def generate_video_text(prompt: str, duration: int, resolution: str = "720p", aspect_ratio: str = "9:16") -> str:
+async def generate_video_text(prompt: str, duration: int, resolution: str = "720p", aspect_ratio: str = "9:16") -> tuple[str, str]:
     duration = max(1, min(V_CHUNK_MAX_SECONDS, int(duration)))
     payload = {
         "prompt": prompt,
@@ -195,10 +231,10 @@ async def generate_video_text(prompt: str, duration: int, resolution: str = "720
     outputs = await poll_until_done(rid, timeout_s=900)
     if not outputs:
         raise RuntimeError("empty output")
-    return outputs[0]
+    return outputs[0], rid
 
 
-async def generate_video_image(image_url: str, prompt: str, duration: int, resolution: str = "720p") -> str:
+async def generate_video_image(image_url: str, prompt: str, duration: int, resolution: str = "720p") -> tuple[str, str]:
     duration = max(1, min(V_CHUNK_MAX_SECONDS, int(duration)))
     payload = {
         "image": image_url,
@@ -212,10 +248,10 @@ async def generate_video_image(image_url: str, prompt: str, duration: int, resol
     outputs = await poll_until_done(rid, timeout_s=900)
     if not outputs:
         raise RuntimeError("empty output")
-    return outputs[0]
+    return outputs[0], rid
 
 
-async def generate_tts_arabic(text: str, voice_key: str = "female_nour", speaking_rate: float = 1.0) -> str:
+async def generate_tts_arabic(text: str, voice_key: str = "female_nour", speaking_rate: float = 1.0) -> tuple[str, str]:
     voice = AR_VOICES.get(voice_key) or AR_VOICES["female_nour"]
     payload = {
         "text": text,
@@ -227,7 +263,7 @@ async def generate_tts_arabic(text: str, voice_key: str = "female_nour", speakin
     outputs = await poll_until_done(rid, timeout_s=240)
     if not outputs:
         raise RuntimeError("empty output")
-    return outputs[0]
+    return outputs[0], rid
 
 
 async def download_bytes(url: str) -> bytes:

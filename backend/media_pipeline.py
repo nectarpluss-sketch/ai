@@ -80,16 +80,16 @@ def ffmpeg_replace_audio(video_path: str, audio_path: str, out_path: str) -> Non
 # ---------------------------------------------------------------------------
 # Pipeline entry points
 # ---------------------------------------------------------------------------
-async def generate_image_bytes(prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes, str]:
-    """Generate a single image via WaveSpeedAI and return (bytes, mime)."""
-    url = await wavespeed.generate_image(prompt, aspect_ratio=aspect_ratio)
+async def generate_image_bytes(prompt: str, aspect_ratio: str = "1:1") -> tuple[bytes, str, str]:
+    """Generate a single image via WaveSpeedAI and return (bytes, mime, prediction_id)."""
+    url, prediction_id = await wavespeed.generate_image(prompt, aspect_ratio=aspect_ratio)
     data = await wavespeed.download_bytes(url)
     mime = "image/png"
     if url.endswith(".jpg") or url.endswith(".jpeg"):
         mime = "image/jpeg"
     elif url.endswith(".webp"):
         mime = "image/webp"
-    return data, mime
+    return data, mime, prediction_id
 
 
 async def generate_video_bytes(
@@ -100,22 +100,12 @@ async def generate_video_bytes(
     reference_image_url: Optional[str] = None,
     voice_over: Optional[dict] = None,
     on_step: Optional[Callable[[str, dict], Awaitable[None]]] = None,
-) -> bytes:
+) -> tuple[bytes, list[str], Optional[str]]:
     """
     Generate a video 4–60s. Chunks internally if > 20s.
-    Optionally adds Arabic voice-over via WaveSpeed Inworld TTS.
-
-    Parameters
-    ----------
-    prompt: main video prompt
-    duration_seconds: 4–60
-    resolution: "720p" | "1080p"
-    aspect_ratio: "9:16" | "16:9" | "1:1"
-    reference_image_url: publicly reachable https URL (I2V mode).
-                         When set, ONLY the first chunk uses image-to-video; subsequent
-                         chunks fall back to text-to-video with the same prompt.
-    voice_over: dict {text:str, voice_key:str, speaking_rate:float} or None to skip audio
-    on_step: async callback (step_name, extra) invoked as the pipeline progresses
+    Returns (video_bytes, chunk_prediction_ids, tts_prediction_id_or_None).
+    Each chunk_prediction_id is exactly one billed WaveSpeed call — the caller
+    can persist these for a full audit trail of what was actually charged.
     """
     async def _emit(step: str, extra: Optional[dict] = None):
         if on_step:
@@ -128,18 +118,19 @@ async def generate_video_bytes(
     await _emit("planning", {"chunks": chunks, "total": duration_seconds})
 
     # 1) Generate each chunk concurrently
-    async def _gen_chunk(idx: int, secs: int) -> str:
+    async def _gen_chunk(idx: int, secs: int) -> tuple[str, str]:
         if idx == 0 and reference_image_url:
             return await wavespeed.generate_video_image(reference_image_url, prompt, secs, resolution=resolution)
         return await wavespeed.generate_video_text(prompt, secs, resolution=resolution, aspect_ratio=aspect_ratio)
 
     await _emit("generating_video", {"chunks": chunks})
-    urls: list[str] = await asyncio.gather(*[_gen_chunk(i, s) for i, s in enumerate(chunks)])
+    results: list[tuple[str, str]] = await asyncio.gather(*[_gen_chunk(i, s) for i, s in enumerate(chunks)])
+    urls = [u for u, _ in results]
+    prediction_ids = [pid for _, pid in results]
 
-    # 2) Download all chunk MP4s to temp dir
     tmpdir = Path(tempfile.mkdtemp(prefix="video_"))
+    tts_prediction_id: Optional[str] = None
     try:
-        chunk_paths: list[str] = []
         await _emit("downloading_video", {"count": len(urls)})
 
         async def _dl(i: int, u: str) -> str:
@@ -150,16 +141,14 @@ async def generate_video_bytes(
 
         chunk_paths = await asyncio.gather(*[_dl(i, u) for i, u in enumerate(urls)])
 
-        # 3) Concat all chunks
         merged_path = str(tmpdir / "merged.mp4")
         await _emit("merging_video", {})
         await asyncio.get_running_loop().run_in_executor(None, ffmpeg_concat_mp4, chunk_paths, merged_path)
 
         final_path = merged_path
-        # 4) Optional Arabic voice-over
         if voice_over and voice_over.get("text"):
             await _emit("generating_voiceover", {})
-            tts_url = await wavespeed.generate_tts_arabic(
+            tts_url, tts_prediction_id = await wavespeed.generate_tts_arabic(
                 voice_over["text"],
                 voice_key=voice_over.get("voice_key", "female_nour"),
                 speaking_rate=float(voice_over.get("speaking_rate", 1.0)),
@@ -177,6 +166,6 @@ async def generate_video_bytes(
         with open(final_path, "rb") as f:
             data = f.read()
         await _emit("done", {"bytes": len(data)})
-        return data
+        return data, prediction_ids, tts_prediction_id
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

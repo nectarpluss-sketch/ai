@@ -429,14 +429,32 @@ class ImageRequest(BaseModel):
 @api_router.get("/pricing")
 async def pricing():
     """Public pricing sheet the frontend can render before submission."""
+    durations = [4, 6, 8, 10, 15, 20, 30, 60]
+    video_720p_table = [
+        {"seconds": d, "credits": wavespeed.cost_video_seconds(d, "720p"), "usd": round(d * wavespeed.PRICE_V_720_PER_S_USD, 4), "chunks": wavespeed.plan_video_chunks(d)}
+        for d in durations
+    ]
+    video_1080p_table = [
+        {"seconds": d, "credits": wavespeed.cost_video_seconds(d, "1080p"), "usd": round(d * wavespeed.PRICE_V_1080_PER_S_USD, 4), "chunks": wavespeed.plan_video_chunks(d)}
+        for d in durations
+    ]
     return {
-        "image": wavespeed.cost_image(),
+        "credit_conversion": {"usd_per_credit": 1 / wavespeed.USD_TO_CREDITS, "credits_per_usd": wavespeed.USD_TO_CREDITS},
+        "image": {"credits": wavespeed.cost_image(), "usd": wavespeed.PRICE_T2I_USD, "model": wavespeed.MODEL_T2I},
         "video_720p_per_second": wavespeed.usd_to_credits(wavespeed.PRICE_V_720_PER_S_USD),
         "video_1080p_per_second": wavespeed.usd_to_credits(wavespeed.PRICE_V_1080_PER_S_USD),
+        "video_720p_table": video_720p_table,
+        "video_1080p_table": video_1080p_table,
         "tts_per_1000_chars": wavespeed.usd_to_credits(wavespeed.PRICE_TTS_PER_1K_USD),
         "min_video_seconds": wavespeed.V_MIN_SECONDS,
         "max_video_seconds": wavespeed.V_MAX_SECONDS,
         "voices": [{"key": k, **v} for k, v in wavespeed.AR_VOICES.items()],
+        "models": {
+            "t2i": wavespeed.MODEL_T2I,
+            "t2v": wavespeed.MODEL_T2V,
+            "i2v": wavespeed.MODEL_I2V,
+            "tts": wavespeed.MODEL_TTS,
+        },
     }
 
 
@@ -475,18 +493,31 @@ async def generate_image(req: ImageRequest, user: dict = Depends(get_current_use
     except HTTPException as e:
         return JSONResponse({"error": e.detail}, status_code=e.status_code)
     try:
-        raw, mime = await media_pipeline.generate_image_bytes(prompt, aspect_ratio=req.aspect_ratio or "1:1")
+        raw, mime, prediction_id = await media_pipeline.generate_image_bytes(prompt, aspect_ratio=req.aspect_ratio or "1:1")
         ext = "png" if "png" in mime else ("jpg" if "jpe" in mime else "webp" if "webp" in mime else "png")
         path = f"{APP_NAME}/uploads/{owner}/{uuid.uuid4()}.{ext}"
         await run_in_threadpool(_put_object, path, raw, mime)
     except Exception as e:  # noqa: BLE001
         logger.error("image generation failed: %s", e)
+        msg = str(e)
+        if "رصيد" in msg:
+            return JSONResponse({"error": msg}, status_code=402)
         return JSONResponse({"error": "تعذّر إنشاء الصورة. حاول مرة أخرى."}, status_code=502)
 
-    await _deduct_credits(owner, cost, "image", {"prompt": prompt[:200]})
-    record = {"id": str(uuid.uuid4()), "owner_id": owner, "prompt": prompt, "storage_path": path, "mime": mime, "cost": cost, "created_at": now().isoformat()}
+    await _deduct_credits(owner, cost, "image", {"prompt": prompt[:200], "prediction_id": prediction_id, "model": wavespeed.MODEL_T2I})
+    record = {
+        "id": str(uuid.uuid4()),
+        "owner_id": owner,
+        "prompt": prompt,
+        "storage_path": path,
+        "mime": mime,
+        "cost": cost,
+        "prediction_id": prediction_id,
+        "model": wavespeed.MODEL_T2I,
+        "created_at": now().isoformat(),
+    }
     await db.images.insert_one(dict(record))
-    return {"id": record["id"], "url": f"/api/files/{path}", "prompt": prompt, "created_at": record["created_at"], "cost": cost}
+    return {"id": record["id"], "url": f"/api/files/{path}", "prompt": prompt, "created_at": record["created_at"], "cost": cost, "prediction_id": prediction_id, "model": wavespeed.MODEL_T2I}
 
 
 class ImageUploadIn(BaseModel):
@@ -543,8 +574,8 @@ V_RESOLUTIONS = ["720p", "1080p"]
 class VoiceOverIn(BaseModel):
     enabled: bool = True
     text: Optional[str] = ""
-    voice_key: str = "female_nour"
-    speaking_rate: float = 1.0
+    voice_key: Optional[str] = None  # None → use admin default_voice_key
+    speaking_rate: Optional[float] = None  # None → use admin default
 
 
 class VideoCreateRequest(BaseModel):
@@ -578,11 +609,11 @@ async def _run_video_job(job_id: str, owner: str, req: VideoCreateRequest, ref_u
         if req.voice_over and req.voice_over.enabled and (req.voice_over.text or "").strip():
             voice = {
                 "text": req.voice_over.text.strip(),
-                "voice_key": req.voice_over.voice_key,
-                "speaking_rate": float(req.voice_over.speaking_rate),
+                "voice_key": req.voice_over.voice_key or "female_nour",
+                "speaking_rate": float(req.voice_over.speaking_rate or 1.0),
             }
 
-        data = await media_pipeline.generate_video_bytes(
+        data, chunk_prediction_ids, tts_prediction_id = await media_pipeline.generate_video_bytes(
             prompt=req.prompt.strip(),
             duration_seconds=req.duration_seconds,
             resolution=_resolve_resolution(req.resolution),
@@ -604,12 +635,34 @@ async def _run_video_job(job_id: str, owner: str, req: VideoCreateRequest, ref_u
             "duration_seconds": req.duration_seconds,
             "cost": total_cost,
             "with_audio": bool(voice),
+            "chunk_prediction_ids": chunk_prediction_ids,
+            "tts_prediction_id": tts_prediction_id,
+            "model": (wavespeed.MODEL_I2V if ref_url else wavespeed.MODEL_T2V),
+            "tts_model": wavespeed.MODEL_TTS if tts_prediction_id else None,
             "created_at": now().isoformat(),
         })
-        await _deduct_credits(owner, total_cost, "video", {"job_id": job_id, "duration": req.duration_seconds})
+        await _deduct_credits(
+            owner,
+            total_cost,
+            "video",
+            {
+                "job_id": job_id,
+                "duration": req.duration_seconds,
+                "chunk_prediction_ids": chunk_prediction_ids,
+                "tts_prediction_id": tts_prediction_id,
+                "model": (wavespeed.MODEL_I2V if ref_url else wavespeed.MODEL_T2V),
+            },
+        )
         await db.media_jobs.update_one(
             {"id": job_id, "owner_id": owner},
-            {"$set": {"status": "completed", "step": "done", "url": f"/api/files/{path}", "updated_at": now().isoformat()}},
+            {"$set": {
+                "status": "completed",
+                "step": "done",
+                "url": f"/api/files/{path}",
+                "chunk_prediction_ids": chunk_prediction_ids,
+                "tts_prediction_id": tts_prediction_id,
+                "updated_at": now().isoformat(),
+            }},
         )
     except Exception as e:  # noqa: BLE001
         logger.error("video job %s failed: %s", job_id, e)
@@ -627,12 +680,23 @@ async def create_video(req: VideoCreateRequest, user: dict = Depends(get_current
         return JSONResponse({"error": "اكتب وصفًا للفيديو أولًا."}, status_code=400)
     if len(prompt) > 2000:
         return JSONResponse({"error": "الوصف طويل جدًا."}, status_code=400)
-    duration = max(wavespeed.V_MIN_SECONDS, min(wavespeed.V_MAX_SECONDS, int(req.duration_seconds)))
-    resolution = _resolve_resolution(req.resolution)
+
+    # Consult admin settings for defaults + max clamp
+    settings = await _get_settings()
+    max_secs = int(settings.get("max_video_seconds") or wavespeed.V_MAX_SECONDS)
+    duration = max(wavespeed.V_MIN_SECONDS, min(max_secs, int(req.duration_seconds)))
+    # Resolution is now admin-controlled; user cannot override
+    resolution = settings.get("default_video_resolution") or "720p"
     aspect_ratio = _resolve_orientation(req.aspect_ratio)
     req.duration_seconds = duration
     req.resolution = resolution
     req.aspect_ratio = aspect_ratio
+
+    # If audio enabled but no explicit voice_key, use admin default
+    if req.voice_over and req.voice_over.enabled:
+        if not req.voice_over.voice_key or req.voice_over.voice_key not in wavespeed.AR_VOICES:
+            req.voice_over.voice_key = settings.get("default_voice_key") or "female_nour"
+        req.voice_over.speaking_rate = float(settings.get("default_speaking_rate") or 1.0)
 
     # Resolve reference image (I2V) to a public https URL if the mode requires it
     ref_url: Optional[str] = None
@@ -673,6 +737,8 @@ async def create_video(req: VideoCreateRequest, user: dict = Depends(get_current
         "aspect_ratio": aspect_ratio,
         "mode": req.mode,
         "with_audio": bool(tts_cost),
+        "voice_key": (req.voice_over.voice_key if (req.voice_over and req.voice_over.enabled) else None),
+        "speaking_rate": (float(req.voice_over.speaking_rate) if (req.voice_over and req.voice_over.enabled) else None),
         "created_at": now().isoformat(),
         "updated_at": now().isoformat(),
     }
@@ -949,6 +1015,30 @@ async def root():
 # ---------------------------------------------------------------------------
 # Admin panel — role-protected. All routes require role=="admin".
 # ---------------------------------------------------------------------------
+DEFAULT_SETTINGS = {
+    "default_video_resolution": "720p",  # "720p" | "1080p"
+    "default_voice_key": "female_nour",  # WaveSpeed voice key
+    "default_speaking_rate": 1.0,
+    "audio_enabled_default": True,
+    "enabled_durations": [4, 6, 8, 10, 15, 20, 30, 60],
+    "max_video_seconds": 60,
+    "t2i_model": "pruna-ai/p-image/text-to-image",
+    "t2v_model": "pruna-ai/p-video/text-to-video",
+    "i2v_model": "pruna-ai/p-video/image-to-video",
+    "tts_model": "inworld/inworld-1.5-mini/text-to-speech",
+    "signup_bonus_credits": 100,
+}
+
+
+async def _get_settings() -> dict:
+    doc = await db.app_settings.find_one({"id": "global"})
+    if not doc:
+        doc = {"id": "global", **DEFAULT_SETTINGS, "updated_at": now().isoformat()}
+        await db.app_settings.insert_one(dict(doc))
+    merged = {**DEFAULT_SETTINGS, **{k: v for k, v in doc.items() if k not in {"_id", "id"}}}
+    return merged
+
+
 class AdminSetCreditsIn(BaseModel):
     credits: int = Field(ge=0, le=10_000_000)
 
@@ -1107,6 +1197,149 @@ async def admin_list_videos(limit: int = 100, _: dict = Depends(get_admin_user))
     limit = max(1, min(500, limit))
     items = await db.videos.find({"storage_path": {"$exists": True}}).sort("created_at", -1).to_list(limit)
     return [{"id": v["job_id"], "owner_id": v.get("owner_id"), "prompt": v.get("prompt"), "url": f"/api/files/{v['storage_path']}", "created_at": v.get("created_at")} for v in items]
+
+
+@api_router.get("/admin/settings")
+async def admin_get_settings(_: dict = Depends(get_admin_user)):
+    return await _get_settings()
+
+
+class AdminSettingsIn(BaseModel):
+    default_video_resolution: Optional[str] = None
+    default_voice_key: Optional[str] = None
+    default_speaking_rate: Optional[float] = None
+    audio_enabled_default: Optional[bool] = None
+    enabled_durations: Optional[List[int]] = None
+    max_video_seconds: Optional[int] = None
+    t2i_model: Optional[str] = None
+    t2v_model: Optional[str] = None
+    i2v_model: Optional[str] = None
+    tts_model: Optional[str] = None
+    signup_bonus_credits: Optional[int] = None
+
+
+@api_router.patch("/admin/settings")
+async def admin_update_settings(body: AdminSettingsIn, admin: dict = Depends(get_admin_user)):
+    updates = {k: v for k, v in body.dict().items() if v is not None}
+    if not updates:
+        return await _get_settings()
+    # basic validation
+    if "default_video_resolution" in updates and updates["default_video_resolution"] not in ("720p", "1080p"):
+        return JSONResponse({"error": "الدقة يجب أن تكون 720p أو 1080p."}, status_code=400)
+    if "default_voice_key" in updates and updates["default_voice_key"] not in wavespeed.AR_VOICES:
+        return JSONResponse({"error": "صوت غير مدعوم."}, status_code=400)
+    if "enabled_durations" in updates:
+        updates["enabled_durations"] = sorted({int(x) for x in updates["enabled_durations"] if 1 <= int(x) <= 60})
+    if "max_video_seconds" in updates:
+        updates["max_video_seconds"] = max(4, min(60, int(updates["max_video_seconds"])))
+    updates["updated_at"] = now().isoformat()
+    await db.app_settings.update_one({"id": "global"}, {"$set": updates}, upsert=True)
+    await _audit(uid(admin), "admin.update_settings", {"fields": list(updates.keys())})
+    return await _get_settings()
+
+
+@api_router.get("/admin/generations")
+async def admin_list_generations(limit: int = 100, _: dict = Depends(get_admin_user)):
+    """Unified feed of every AI generation with WaveSpeed audit info."""
+    limit = max(1, min(300, limit))
+    settings = await _get_settings()
+    images = await db.images.find({}).sort("created_at", -1).to_list(limit)
+    jobs = await db.media_jobs.find({}).sort("created_at", -1).to_list(limit)
+    apps = await db.app_projects.find({}).sort("created_at", -1).to_list(limit)
+    out = []
+    for i in images:
+        cost = int(i.get("cost", 0) or 0)
+        out.append({
+            "type": "image",
+            "id": i["id"],
+            "owner_id": i.get("owner_id"),
+            "prompt": i.get("prompt"),
+            "status": "completed" if not i.get("uploaded") else "uploaded",
+            "cost_credits": cost,
+            "cost_usd": round(cost / wavespeed.USD_TO_CREDITS, 4),
+            "model": i.get("model") or settings.get("t2i_model") or wavespeed.MODEL_T2I,
+            "prediction_ids": [i.get("prediction_id")] if i.get("prediction_id") else [],
+            "url": f"/api/files/{i['storage_path']}" if i.get("storage_path") else None,
+            "created_at": i.get("created_at"),
+        })
+    for j in jobs:
+        cost = int(j.get("cost", 0) or 0)
+        chunk_ids = j.get("chunk_prediction_ids") or []
+        tts_id = j.get("tts_prediction_id")
+        model = wavespeed.MODEL_I2V if j.get("mode") == "image_to_video" else (settings.get("t2v_model") or wavespeed.MODEL_T2V)
+        out.append({
+            "type": "video",
+            "id": j.get("id"),
+            "owner_id": j.get("owner_id"),
+            "prompt": j.get("prompt"),
+            "status": j.get("status"),
+            "step": j.get("step"),
+            "cost_credits": cost,
+            "cost_usd": round(cost / wavespeed.USD_TO_CREDITS, 4),
+            "model": model,
+            "tts_model": settings.get("tts_model") if tts_id else None,
+            "duration_seconds": j.get("duration_seconds"),
+            "resolution": j.get("resolution"),
+            "chunks": len(chunk_ids) if chunk_ids else None,
+            "prediction_ids": chunk_ids + ([tts_id] if tts_id else []),
+            "url": j.get("url"),
+            "error": j.get("error"),
+            "created_at": j.get("created_at"),
+        })
+    for a in apps:
+        out.append({
+            "type": "app",
+            "id": a.get("id"),
+            "owner_id": a.get("owner_id"),
+            "prompt": (a.get("idea") or "")[:200],
+            "status": "completed",
+            "cost_credits": 0,
+            "cost_usd": 0.0,
+            "model": "gpt-5.4",
+            "prediction_ids": [],
+            "created_at": a.get("created_at"),
+        })
+    out.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+    return out[:limit]
+
+
+class AdminAddCreditsIn(BaseModel):
+    amount: int = Field(..., ge=-1_000_000, le=1_000_000)
+    reason: str = ""
+
+
+@api_router.post("/admin/users/{user_id}/credits/add")
+async def admin_add_credits(user_id: str, body: AdminAddCreditsIn, admin: dict = Depends(get_admin_user)):
+    """Positive amount adds credits, negative removes them. Idempotent + audited."""
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        return JSONResponse({"error": "معرّف غير صالح."}, status_code=400)
+    target = await db.users.find_one({"_id": oid})
+    if not target:
+        return JSONResponse({"error": "المستخدم غير موجود."}, status_code=404)
+    new_balance = max(0, int(target.get("credits", 0) or 0) + int(body.amount))
+    await db.users.update_one({"_id": oid}, {"$set": {"credits": new_balance}})
+    await db.credit_transactions.insert_one({
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "amount": int(body.amount),
+        "reason": (body.reason or "admin_manual").strip()[:200],
+        "meta": {"admin_id": uid(admin)},
+        "created_at": now().isoformat(),
+    })
+    await _audit(uid(admin), "admin.add_credits", {"target": user_id, "delta": int(body.amount), "balance": new_balance})
+    return {"ok": True, "credits": new_balance}
+
+
+@api_router.get("/admin/credits/transactions")
+async def admin_credit_transactions(user_id: Optional[str] = None, limit: int = 100, _: dict = Depends(get_admin_user)):
+    limit = max(1, min(500, limit))
+    q: dict = {}
+    if user_id:
+        q["user_id"] = user_id
+    items = await db.credit_transactions.find(q, {"_id": 0}).sort("created_at", -1).to_list(limit)
+    return items
 
 
 app.include_router(api_router)

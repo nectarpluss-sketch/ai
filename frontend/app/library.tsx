@@ -6,6 +6,7 @@ import { Feather } from "@expo/vector-icons";
 import * as Sharing from "expo-sharing";
 import * as FileSystem from "expo-file-system/legacy";
 import { useVideoPlayer, VideoView } from "expo-video";
+import { useRouter } from "expo-router";
 
 import { Screen, Header } from "@/src/components/ui";
 import { COLORS, FONTS, RADIUS, panelShadow } from "@/src/theme/colors";
@@ -17,6 +18,7 @@ type VidItem = { id: string; url: string; prompt: string; resolution?: string };
 
 export default function Library() {
   const insets = useSafeAreaInsets();
+  const router = useRouter();
   const { user, token, logout } = useAuth();
   const [tab, setTab] = useState<"images" | "videos">("images");
   const [images, setImages] = useState<ImgItem[]>([]);
@@ -77,7 +79,16 @@ export default function Library() {
           <View style={{ flex: 1 }}>
             <Text style={styles.accountName}>{user?.name || "مستخدم AI M580"}</Text>
             <Text style={styles.accountEmail}>{user?.email}</Text>
+            {typeof user?.credits === "number" && (
+              <Text style={styles.accountEmail}>الرصيد: {user.credits} نقطة</Text>
+            )}
           </View>
+          {user?.role === "admin" && (
+            <Pressable testID="open-admin" onPress={() => router.push("/admin")} style={[styles.logoutBtn, { borderColor: "rgba(242,178,60,0.5)" }]}>
+              <Feather name="shield" size={15} color={COLORS.primary} />
+              <Text style={[styles.logoutText, { color: COLORS.primary }]}>Admin</Text>
+            </Pressable>
+          )}
           <Pressable testID="logout-button" onPress={logout} style={styles.logoutBtn}>
             <Feather name="log-out" size={15} color={COLORS.destructive} />
             <Text style={styles.logoutText}>خروج</Text>

@@ -22,17 +22,16 @@ const RATIOS = [
   { id: "16:9", label: "١٦:٩ أفقي", ar: 16 / 9 },
   { id: "1:1", label: "١:١ مربع", ar: 1 },
 ] as const;
-const DURATIONS = [4, 8, 12, 16, 20, 30, 45, 60];
-const RESOLUTIONS = ["720p", "1080p"] as const;
+const DURATIONS = [4, 6, 8, 10, 15, 20, 30, 60];
 
 const STEP_LABEL: Record<string, string> = {
-  preparing: "تجهيز الطلب…",
-  planning: "تقسيم الفيديو إلى مقاطع…",
-  generating_video: "توليد مقاطع الفيديو…",
-  downloading_video: "تنزيل المقاطع…",
-  merging_video: "دمج المقاطع في فيديو واحد…",
-  generating_voiceover: "توليد الصوت العربي…",
-  merging_audio: "دمج الصوت مع الفيديو…",
+  preparing: "جاري تحليل الطلب…",
+  planning: "جاري إنشاء المشاهد…",
+  generating_video: "جاري إنشاء المشاهد…",
+  downloading_video: "جاري تحضير المقاطع…",
+  merging_video: "جاري دمج المقاطع…",
+  generating_voiceover: "جاري إنشاء الصوت العربي…",
+  merging_audio: "جاري دمج الصوت مع الفيديو…",
   queued: "في الانتظار…",
 };
 
@@ -42,19 +41,15 @@ export default function VideoPage() {
   const [prompt, setPrompt] = useState("");
   const [ratio, setRatio] = useState<string>("9:16");
   const [duration, setDuration] = useState(8);
-  const [resolution, setResolution] = useState<string>("720p");
   const [image, setImage] = useState<{ id: string; uri: string } | null>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
-  // voice-over
   const [audioEnabled, setAudioEnabled] = useState(true);
-  const [voiceText, setVoiceText] = useState("");
-  const [voiceKey, setVoiceKey] = useState<string>("female_nour");
   const [phase, setPhase] = useState<Phase>("idle");
   const [step, setStep] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
-  const [estimate, setEstimate] = useState<{ total: number; video_cost: number; tts_cost: number; chunks: number[] } | null>(null);
+  const [estimate, setEstimate] = useState<{ total: number; chunks: number[] } | null>(null);
   const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelledRef = useRef(false);
 
@@ -62,7 +57,7 @@ export default function VideoPage() {
 
   useEffect(() => () => { cancelledRef.current = true; if (pollRef.current) clearTimeout(pollRef.current); }, []);
 
-  // ---- upfront cost estimate ----
+  // cost estimate — Arabic voice text defaults to the prompt itself
   useEffect(() => {
     let cancelled = false;
     const t = setTimeout(async () => {
@@ -71,15 +66,15 @@ export default function VideoPage() {
           method: "POST",
           body: JSON.stringify({
             duration_seconds: duration,
-            resolution,
-            voice_over: { enabled: audioEnabled, text: voiceText },
+            resolution: "720p",
+            voice_over: { enabled: audioEnabled, text: audioEnabled ? (prompt || " ") : "" },
           }),
         });
-        if (!cancelled) setEstimate(est);
+        if (!cancelled) setEstimate({ total: est.total, chunks: est.chunks });
       } catch { /* ignore */ }
-    }, 250);
+    }, 300);
     return () => { cancelled = true; clearTimeout(t); };
-  }, [duration, resolution, audioEnabled, voiceText]);
+  }, [duration, audioEnabled, prompt]);
 
   const pickImage = useCallback(async () => {
     const current = await ImagePicker.getMediaLibraryPermissionsAsync();
@@ -92,7 +87,7 @@ export default function VideoPage() {
       setPhase("error");
       return;
     }
-    const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], quality: 0.7, base64: true });
+    const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], quality: 0.75, base64: true });
     if (result.canceled || !result.assets?.[0]) return;
     const asset = result.assets[0];
     if (!asset.base64) return;
@@ -124,7 +119,7 @@ export default function VideoPage() {
           try { await refreshUser?.(); } catch { /* ignore */ }
           return;
         }
-        if (job.status === "failed") throw new Error(job?.error ?? "فشل إنشاء الفيديو. جرّب وصفًا مختلفًا.");
+        if (job.status === "failed") throw new Error(job?.error ?? "فشل إنشاء الفيديو.");
         setPhase((job.step || "generating_video") as Phase);
         poll(id);
       } catch (e) {
@@ -147,16 +142,13 @@ export default function VideoPage() {
         body: JSON.stringify({
           prompt,
           duration_seconds: duration,
-          resolution,
+          resolution: "720p", // backend/admin controlled, hidden from user
           aspect_ratio: ratio,
           mode: image ? "image_to_video" : "text_to_video",
           reference_image_id: image?.id ?? null,
-          voice_over: {
-            enabled: audioEnabled,
-            text: voiceText,
-            voice_key: voiceKey,
-            speaking_rate: 1.0,
-          },
+          // Arabic voice-over uses the prompt text itself. Admin controls voice/dialect
+          // from the dashboard; the user only toggles audio on/off.
+          voice_over: { enabled: audioEnabled, text: audioEnabled ? prompt : "" },
         }),
       });
       setPhase("planning");
@@ -165,7 +157,7 @@ export default function VideoPage() {
       setError((e as Error).message);
       setPhase("error");
     }
-  }, [prompt, ratio, duration, resolution, image, audioEnabled, voiceText, voiceKey, phase, poll]);
+  }, [prompt, ratio, duration, image, audioEnabled, phase, poll]);
 
   const download = useCallback(async () => {
     if (!videoUrl) return;
@@ -204,14 +196,15 @@ export default function VideoPage() {
 
         <View style={[styles.panel, panelShadow]}>
           <Text style={styles.label}>الوصف</Text>
-          <TextInput testID="video-prompt-input" value={prompt} onChangeText={setPrompt} placeholder="صف الفيديو الذي تريد إنشاءه…" placeholderTextColor={COLORS.mutedForeground} multiline textAlign="right" style={styles.textArea} />
+          <TextInput testID="video-prompt-input" value={prompt} onChangeText={setPrompt} placeholder="اكتب وصف الفيديو أو السيناريو…" placeholderTextColor={COLORS.mutedForeground} multiline textAlign="right" style={styles.textArea} />
 
           <Text style={[styles.label, { marginTop: 20 }]}>صورة مرجعية — Image to Video (اختياري)</Text>
           {image ? (
             <View style={styles.imageRow}>
               <Image source={{ uri: image.uri }} style={styles.imagePreview} contentFit="cover" />
               <Text style={styles.imageHint}>سيبدأ الفيديو من هذه الصورة.</Text>
-              <Pressable testID="video-remove-image" onPress={() => setImage(null)} style={styles.removeImage}><Feather name="x" size={16} color={COLORS.foreground} /></Pressable>
+              <Pressable testID="video-replace-image" onPress={pickImage} style={styles.imageAction}><Feather name="refresh-ccw" size={14} color={COLORS.foreground} /></Pressable>
+              <Pressable testID="video-remove-image" onPress={() => setImage(null)} style={styles.imageAction}><Feather name="x" size={16} color={COLORS.foreground} /></Pressable>
             </View>
           ) : (
             <Pressable testID="video-pick-image" onPress={pickImage} disabled={uploadingImage} style={styles.imagePicker}>
@@ -229,15 +222,6 @@ export default function VideoPage() {
             ))}
           </View>
 
-          <Text style={[styles.label, { marginTop: 20 }]}>الدقة</Text>
-          <View style={styles.optionRow}>
-            {RESOLUTIONS.map((r) => (
-              <Pressable key={r} testID={`video-res-${r}`} onPress={() => setResolution(r)} style={[styles.option, resolution === r && styles.optionActive]}>
-                <Text style={[styles.optionText, resolution === r && styles.optionTextActive]}>{r}</Text>
-              </Pressable>
-            ))}
-          </View>
-
           <Text style={[styles.label, { marginTop: 20 }]}>الأبعاد</Text>
           <View style={styles.optionRow}>
             {RATIOS.map((r) => (
@@ -247,31 +231,19 @@ export default function VideoPage() {
             ))}
           </View>
 
-          {/* Voice-over */}
+          {/* Audio ON/OFF only — Arabic is always the default; no language/dialect UI */}
           <View style={styles.voiceHead}>
-            <Text style={styles.label}>الصوت العربي 🔊</Text>
+            <View>
+              <Text style={styles.label}>الصوت العربي 🔊</Text>
+              <Text style={styles.voiceHint}>سيُقرأ نص الوصف بصوت عربي طبيعي ويُدمج مع الفيديو تلقائيًا.</Text>
+            </View>
             <Switch testID="video-audio-toggle" value={audioEnabled} onValueChange={setAudioEnabled} trackColor={{ false: COLORS.muted, true: COLORS.primary }} thumbColor={COLORS.foreground} />
           </View>
-          {audioEnabled && (
-            <>
-              <TextInput testID="video-voice-text" value={voiceText} onChangeText={setVoiceText} placeholder="اكتب النص العربي الذي سيُقرأ في الفيديو…" placeholderTextColor={COLORS.mutedForeground} multiline textAlign="right" style={[styles.textArea, { marginTop: 8, minHeight: 72 }]} />
-              <View style={[styles.optionRow, { marginTop: 8 }]}>
-                <Pressable testID="video-voice-female" onPress={() => setVoiceKey("female_nour")} style={[styles.option, voiceKey === "female_nour" && styles.optionActive]}>
-                  <Text style={[styles.optionText, voiceKey === "female_nour" && styles.optionTextActive]}>نور (أنثى)</Text>
-                </Pressable>
-                <Pressable testID="video-voice-male" onPress={() => setVoiceKey("male_omar")} style={[styles.option, voiceKey === "male_omar" && styles.optionActive]}>
-                  <Text style={[styles.optionText, voiceKey === "male_omar" && styles.optionTextActive]}>عمر (ذكر)</Text>
-                </Pressable>
-              </View>
-            </>
-          )}
 
-          {/* Cost estimate */}
           {estimate && (
             <View style={styles.estimateBox} testID="video-estimate">
               <Text style={styles.estimateText}>
-                التكلفة التقديرية: {estimate.total} نقطة {estimate.tts_cost > 0 ? `(فيديو ${estimate.video_cost} + صوت ${estimate.tts_cost})` : ""}
-                {estimate.chunks.length > 1 ? ` — سيتم تقسيم الفيديو إلى ${estimate.chunks.length} مقاطع` : ""}
+                التكلفة التقديرية: {estimate.total} نقطة{estimate.chunks.length > 1 ? ` — ${estimate.chunks.length} مقاطع` : ""}
               </Text>
             </View>
           )}
@@ -291,7 +263,7 @@ export default function VideoPage() {
           </View>
         )}
 
-        {working && <ProgressCard phase={phase} step={step} />}
+        {working && <ProgressCard phase={phase} step={step} audioEnabled={audioEnabled} />}
 
         {phase === "ready" && videoUrl && (
           <View style={[styles.panel, panelShadow]} testID="video-result">
@@ -314,10 +286,12 @@ export default function VideoPage() {
   );
 }
 
-function ProgressCard({ phase, step }: { phase: Phase; step: string }) {
+function ProgressCard({ phase, step, audioEnabled }: { phase: Phase; step: string; audioEnabled: boolean }) {
   const currentLabel = STEP_LABEL[step] || STEP_LABEL[phase] || "جارٍ العمل…";
-  const ordered = ["planning", "generating_video", "downloading_video", "merging_video", "generating_voiceover", "merging_audio"];
-  const activeIdx = Math.max(0, ordered.indexOf(step || phase));
+  const withAudio = audioEnabled
+    ? ["planning", "generating_video", "generating_voiceover", "merging_video", "merging_audio"]
+    : ["planning", "generating_video", "merging_video"];
+  const activeIdx = Math.max(0, withAudio.indexOf(step || phase));
   return (
     <View style={[styles.panel, panelShadow]} testID="video-progress">
       <View style={styles.progressHead}>
@@ -330,7 +304,7 @@ function ProgressCard({ phase, step }: { phase: Phase; step: string }) {
         </View>
       </View>
       <View style={{ marginTop: 18, gap: 10 }}>
-        {ordered.map((s, idx) => (
+        {withAudio.map((s, idx) => (
           <View key={s} style={styles.stepRow}>
             <View style={[styles.stepDot, idx === activeIdx ? { backgroundColor: COLORS.primary } : idx < activeIdx ? { backgroundColor: COLORS.accent } : { backgroundColor: COLORS.muted }]} />
             <Text style={[styles.stepText, idx === activeIdx ? { color: COLORS.foreground } : idx < activeIdx ? { color: COLORS.accent } : { color: COLORS.mutedForeground }]}>{STEP_LABEL[s] || s}</Text>
@@ -349,10 +323,10 @@ const styles = StyleSheet.create({
   panel: { marginTop: 20, borderRadius: RADIUS.xxxl, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.card, padding: 20 },
   label: { fontFamily: FONTS.bold, fontSize: 12, color: COLORS.mutedForeground, textAlign: "right" },
   textArea: { marginTop: 8, minHeight: 100, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.input, padding: 16, fontFamily: FONTS.body, fontSize: 14, color: COLORS.foreground, textAlignVertical: "top" },
-  imageRow: { marginTop: 8, flexDirection: "row", alignItems: "center", gap: 12, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.input, padding: 12 },
+  imageRow: { marginTop: 8, flexDirection: "row", alignItems: "center", gap: 8, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.input, padding: 12 },
   imagePreview: { width: 56, height: 56, borderRadius: RADIUS.md },
   imageHint: { flex: 1, fontFamily: FONTS.body, fontSize: 12, color: COLORS.mutedForeground, textAlign: "right" },
-  removeImage: { width: 32, height: 32, borderRadius: RADIUS.sm, alignItems: "center", justifyContent: "center", backgroundColor: COLORS.muted },
+  imageAction: { width: 32, height: 32, borderRadius: RADIUS.sm, alignItems: "center", justifyContent: "center", backgroundColor: COLORS.muted },
   imagePicker: { marginTop: 8, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, borderRadius: RADIUS.xl, borderWidth: 1, borderStyle: "dashed", borderColor: COLORS.borderStrong, backgroundColor: COLORS.input, paddingVertical: 18 },
   imagePickerText: { fontFamily: FONTS.medium, fontSize: 12, color: COLORS.mutedForeground },
   optionRow: { marginTop: 8, flexDirection: "row", gap: 8 },
@@ -363,7 +337,8 @@ const styles = StyleSheet.create({
   optionText: { fontFamily: FONTS.bold, fontSize: 13, color: COLORS.mutedForeground },
   ratioText: { fontFamily: FONTS.bold, fontSize: 11, color: COLORS.mutedForeground },
   optionTextActive: { color: COLORS.primary },
-  voiceHead: { marginTop: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  voiceHead: { marginTop: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 },
+  voiceHint: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.mutedForeground, textAlign: "right", marginTop: 4, maxWidth: 240 },
   estimateBox: { marginTop: 16, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: "rgba(52,203,206,0.3)", backgroundColor: "rgba(52,203,206,0.08)", padding: 12 },
   estimateText: { fontFamily: FONTS.medium, fontSize: 12, color: COLORS.accent, textAlign: "right" },
   errorBox: { marginTop: 16, borderRadius: RADIUS.xl, borderWidth: 1, borderColor: "rgba(225,75,59,0.4)", backgroundColor: COLORS.destructiveBg, padding: 16 },

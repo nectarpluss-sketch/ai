@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="17" time="5.719" timestamp="2026-08-24T06:27:54.768069+00:00" hostname="agent-env-3d35bdfb-3bb7-4e8d-9bf0-0f6dafb8f9d8"><testcase classname="tests.test_ai_m580_admin" name="test_01_admin_login" time="0.448" /><testcase classname="tests.test_ai_m580_admin" name="test_02_register_user" time="0.285" /><testcase classname="tests.test_ai_m580_admin" name="test_03_me_returns_credits_and_role" time="0.125" /><testcase classname="tests.test_ai_m580_admin" name="test_04_admin_settings_default" time="0.062" /><testcase classname="tests.test_ai_m580_admin" name="test_05_admin_settings_forbidden_for_user" time="0.062" /><testcase classname="tests.test_ai_m580_admin" name="test_06_admin_settings_patch_persists" time="0.125" /><testcase classname="tests.test_ai_m580_admin" name="test_07_admin_settings_patch_forbidden_for_user" time="0.061" /><testcase classname="tests.test_ai_m580_admin" name="test_08_media_video_uses_admin_defaults" time="0.187"><failure message="AssertionError: voice_key expected male_omar got female_nour&#10;assert 'female_nour' == 'male_omar'&#10;  &#10;  - male_omar&#10;  + female_nour">s = &lt;requests.sessions.Session object at 0xfc994da86350&gt;
+
+    def test_08_media_video_uses_admin_defaults(s):
+        """Send resolution=1080p (ignored, admin overrides to whatever's set) &amp;
+        duration=120 (should be clamped to max_video_seconds=30 per prev test).
+        Audio enabled without voice_key → must default to admin default (male_omar)."""
+        h = _auth(_state["admin_token"])
+        # NOTE: VideoCreateRequest has a Pydantic constraint le=60 on duration_seconds,
+        # so sending 120 returns 422 (not clamped as review-request implied).
+        # We first assert that behaviour (documented) then test a Pydantic-valid but
+        # &gt;max_video_seconds value (45 &gt; admin max of 30) to exercise the clamp path.
+        r_over = s.post(f"{API}/media/video", headers=h, json={
+            "prompt": "لقطة سينمائية لشلال في الغابة",
+            "duration_seconds": 120,
+            "resolution": "480p",
+            "aspect_ratio": "16:9",
+            "mode": "text_to_video",
+            "voice_over": {"enabled": True, "text": "مرحبا بالعالم"},
+        })
+        # Currently backend rejects &gt;60 at Pydantic layer with 422. Both 200 (clamped)
+        # and 422 (rejected) are acceptable outcomes — we assert one of them here.
+        assert r_over.status_code in (200, 422), r_over.text
+    
+        # Now the clamp-path test with a Pydantic-valid value that still exceeds
+        # the admin max (30) — should clamp to &lt;=30 and use admin default resolution.
+        r = s.post(f"{API}/media/video", headers=h, json={
+            "prompt": "لقطة سينمائية لشلال في الغابة",
+            "duration_seconds": 45,     # &gt;admin max=30, must clamp
+            "resolution": "480p",        # user-supplied, must be ignored/overridden
+            "aspect_ratio": "16:9",
+            "mode": "text_to_video",
+            "voice_over": {"enabled": True, "text": "مرحبا بالعالم"},  # no voice_key → default
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+        jid = body["job_id"]
+        _state["video_job_id_defaults"] = jid
+        # After admin patch we set max=30 &amp; resolution=1080p
+        j = s.get(f"{API}/media/jobs/{jid}", headers=h).json()
+        assert j.get("resolution") == "1080p", f"resolution expected 1080p got {j.get('resolution')}"
+        assert j.get("duration_seconds") &lt;= 30, f"duration must be clamped &lt;=30, got {j.get('duration_seconds')}"
+        # voice_key default applied
+&gt;       assert j.get("voice_key") == "male_omar", f"voice_key expected male_omar got {j.get('voice_key')}"
+E       AssertionError: voice_key expected male_omar got female_nour
+E       assert 'female_nour' == 'male_omar'
+E         
+E         - male_omar
+E         + female_nour
+
+backend/tests/test_ai_m580_admin.py:186: AssertionError</failure></testcase><testcase classname="tests.test_ai_m580_admin" name="test_09_admin_generations_feed_shape" time="0.062" /><testcase classname="tests.test_ai_m580_admin" name="test_10_admin_generations_forbidden_for_user" time="0.061" /><testcase classname="tests.test_ai_m580_admin" name="test_11_admin_credits_add_positive" time="0.187" /><testcase classname="tests.test_ai_m580_admin" name="test_12_admin_credits_add_negative_clamps" time="0.192" /><testcase classname="tests.test_ai_m580_admin" name="test_13_admin_credits_add_forbidden_for_user" time="0.060" /><testcase classname="tests.test_ai_m580_admin" name="test_14_admin_credit_transactions_for_user" time="0.062" /><testcase classname="tests.test_ai_m580_admin" name="test_15_wavespeed_friendly_arabic_error_on_failed_job" time="3.188" /><testcase classname="tests.test_ai_m580_admin" name="test_16_rbac_sweep" time="0.126" /><testcase classname="tests.test_ai_m580_admin" name="test_99_cleanup" time="0.326" /></testsuite></testsuites>
