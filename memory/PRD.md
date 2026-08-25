@@ -1,6 +1,6 @@
 # AI M580 — Product Requirements Document
 
-Last updated: 2026-08-24 (iteration 7 — video chunking + provider hardening)
+Last updated: 2026-08-25 (iteration 8 — session persistence + creator identity)
 
 ## Overview
 AI M580 is a full-stack Arabic-first AI mobile app on Expo + FastAPI + MongoDB.
@@ -8,8 +8,45 @@ It offers streaming AI chat, AI image generation, AI video generation with autom
 chunking + Arabic voice-over, real image search from the internet, image-to-image
 editing, and a manual subscription system for PRO/PREMIUM plans.
 
-All generative-media traffic (T2I / T2V / I2V / Arabic TTS) goes through
-**WaveSpeedAI**. Chat and Vision analysis go through the **Emergent LLM Key**.
+## Iteration 8 changes (final polish requested by user)
+
+1. **Session persistence — root-cause fix**. The previous `AuthContext` cleared
+   the token on *any* `/api/auth/me` error, so a transient network hiccup or a
+   500 during cold-start silently logged the user out. The new implementation:
+   - Stores `access_token` in `SecureStore` (native) / AsyncStorage (web) and a
+     JSON snapshot of the user under `aim580_user_cache_v1` (AsyncStorage).
+   - On cold start, restores BOTH instantly — the user never sees the login screen
+     if a valid token exists on disk.
+   - `/api/auth/me` runs in the background AFTER restore. It only clears the
+     session on HTTP **401 / 403** (real auth failures). Network errors, 5xx,
+     offline launches keep the cached session intact.
+   - Adds `AppState` listener so the token is re-validated when the app returns
+     to the foreground (fresh credits/plan/role without a full reload).
+   - The API client now attaches `.status` to thrown errors so the auth layer
+     can distinguish real auth failures from transient failures.
+
+2. **Creator identity — extended**. The chat system prompt now answers three
+   variations of the identity question:
+   - Who developed you? → `أبو خلف (محمد الصنعاني) قام بتطويري.` (unchanged)
+   - Who owns the idea? → `الفكرة: فكرة أحمد الابي.`
+   - Combined question → `طوّرني أبو خلف (محمد الصنعاني)، والفكرة: فكرة أحمد الابي.`
+   Verified live against the streaming `/api/chat` endpoint for 5 phrasings.
+
+3. Segmind key stored server-side (`.env` → `SEGMIND_API_KEY`) but the provider
+   swap itself has NOT been executed. All generation traffic still goes to
+   WaveSpeed as agreed with the user.
+
+## Iteration 7 (previous, still active)
+- `V_CHUNK_MAX_SECONDS = 10` matches Pruna's documented safe range.
+- ffmpeg installed for real chunk merges.
+- Provider errors surfaced to `audit_logs` with an Arabic friendly wrapper.
+
+## Iteration 6 (previous, still active)
+- Manual subscription flow (PRO $10 / 4,000, PREMIUM $18 / 8,000).
+- Atomic pending→approving→approved transition with best-effort rollback.
+- Admin subscription requests + payment settings tabs.
+- Upgrade + Subscribe screens with dynamic credit / plan CTA.
+
 
 ## Iteration 7 changes (root-cause fix for "Provider rejected" video error)
 1. **Video chunk limit corrected**: `V_CHUNK_MAX_SECONDS` was 20s → now **10s** to match

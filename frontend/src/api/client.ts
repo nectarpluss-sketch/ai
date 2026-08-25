@@ -7,7 +7,10 @@ export const getToken = () => storage.secureGet(TOKEN_KEY, "");
 export const setToken = (t: string) => storage.secureSet(TOKEN_KEY, t);
 export const clearToken = () => storage.secureRemove(TOKEN_KEY);
 
-/** JSON API helper. Attaches Bearer token, returns parsed JSON, throws Arabic error. */
+/** JSON API helper. Attaches Bearer token, returns parsed JSON, throws Arabic error.
+ *  The thrown Error carries `.status` (HTTP code, 0 for network) so callers can react
+ *  to auth-only failures without clearing sessions on transient network hiccups.
+ */
 export async function api<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
   const token = await getToken();
   const headers: Record<string, string> = { "Content-Type": "application/json", ...(opts.headers as any) };
@@ -16,7 +19,9 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
   try {
     res = await fetch(`${BASE}${path}`, { ...opts, headers });
   } catch {
-    throw new Error("تعذّر الاتصال بالخادم. تحقّق من الإنترنت.");
+    const err: any = new Error("تعذّر الاتصال بالخادم. تحقّق من الإنترنت.");
+    err.status = 0; // network / offline
+    throw err;
   }
   const text = await res.text();
   let data: any = null;
@@ -26,7 +31,9 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
     data = null;
   }
   if (!res.ok) {
-    throw new Error((data && data.error) || "حدث خطأ. حاول مرة أخرى.");
+    const err: any = new Error((data && data.error) || "حدث خطأ. حاول مرة أخرى.");
+    err.status = res.status;
+    throw err;
   }
   return data as T;
 }
