@@ -10,6 +10,7 @@ type AuthState = {
   user: User | null;
   token: string | null;
   loading: boolean;
+  lastCheckedAt: Date | null;
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, password: string, name?: string) => Promise<void>;
   logout: () => Promise<void>;
@@ -27,6 +28,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [token, setTok] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [lastCheckedAt, setLastCheckedAt] = useState<Date | null>(null);
   // Guard so background refresh only runs after we've mounted once.
   const bootedRef = useRef(false);
 
@@ -57,6 +59,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         try {
           const me = await api<User>("/api/auth/me");
           setUser(me);
+          setLastCheckedAt(new Date());
           await storage.setItem(USER_CACHE_KEY, JSON.stringify(me));
         } catch (e: any) {
           const s = e?.status ?? -1;
@@ -86,6 +89,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         try {
           const me = await api<User>("/api/auth/me");
           setUser(me);
+          setLastCheckedAt(new Date());
           await storage.setItem(USER_CACHE_KEY, JSON.stringify(me));
         } catch (e: any) {
           const s = e?.status ?? -1;
@@ -110,6 +114,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await storage.setItem(USER_CACHE_KEY, JSON.stringify(res.user));
     setTok(res.access_token);
     setUser(res.user);
+    setLastCheckedAt(new Date());
   };
 
   const register = async (email: string, password: string, name?: string) => {
@@ -121,6 +126,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await storage.setItem(USER_CACHE_KEY, JSON.stringify(res.user));
     setTok(res.access_token);
     setUser(res.user);
+    setLastCheckedAt(new Date());
   };
 
   const logout = async () => {
@@ -133,19 +139,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await storage.removeItem(USER_CACHE_KEY);
     setUser(null);
     setTok(null);
+    setLastCheckedAt(null);
   };
 
   const refreshUser = useCallback(async () => {
     try {
       const me = await api<User>("/api/auth/me");
       setUser(me);
+      setLastCheckedAt(new Date());
       await storage.setItem(USER_CACHE_KEY, JSON.stringify(me));
     } catch {
       /* ignore — never log the user out from a background refresh */
     }
   }, []);
 
-  return <AuthCtx.Provider value={{ user, token, loading, login, register, logout, refreshUser }}>{children}</AuthCtx.Provider>;
+  return <AuthCtx.Provider value={{ user, token, loading, lastCheckedAt, login, register, logout, refreshUser }}>{children}</AuthCtx.Provider>;
 }
 
 export const useAuth = () => useContext(AuthCtx);
